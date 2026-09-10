@@ -589,14 +589,24 @@ short centred hint "Ask what the fleet is doing" and the SlashChips.
 
 Full-screen sheet sliding up from the bottom. Fields, in order:
 
-1. projtrack URL. Default `http://<tailscale-host>:8787`; placeholder shows the
-   default. Below it a "Test" text button that hits `/health` and shows a
-   green check or the error text inline.
-2. Bridge URL (pane bridge and chat). Same Test button against `/chat/state`.
-3. Bearer token. Masked, with a reveal toggle.
-4. Poll intervals: a single "Live refresh" segmented control, Fast (1 s pane /
+1. Bridge URL. Everything the app reads goes through it: panes, chat, and
+   projtrack, which the bridge proxies under `/projtrack/*`. Defaults to the
+   origin the page was served from, since whatever served the page answers the
+   API in both deployments there are. Below it a "Test" text button that hits
+   `/chat/state` and then `/projtrack/health`, showing a green check or the
+   error text inline — two services behind one address, and either can be the
+   one that is down.
+
+   This was two fields until it was one. The spec asked for a projtrack URL of
+   its own, default `http://<tailscale-host>:8787`, which cannot work: projtrack
+   binds loopback and sends no CORS headers, so no browser reaches it directly
+   and the app has always asked the bridge for `/projtrack/*` instead. The
+   second field was one address under two names, with a default that named the
+   phone.
+2. Bearer token. Masked, with a reveal toggle.
+3. Poll intervals: a single "Live refresh" segmented control, Fast (1 s pane /
    2 s chat), Normal (2 s / 3 s, default), Slow (5 s / 10 s).
-5. About: app version, build hash, a link to this document's location.
+4. About: app version, build hash, a link to this document's location.
 
 Values persist in `localStorage` on the laptop and in Tauri's store plugin on
 Android. A Done button top-right closes the sheet; the Test buttons never block

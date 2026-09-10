@@ -5,7 +5,6 @@
 export type PollSpeed = 'fast' | 'normal' | 'slow';
 
 export interface Settings {
-  projtrackUrl: string;
   bridgeUrl: string;
   token: string;
   pollSpeed: PollSpeed;
@@ -64,37 +63,12 @@ function defaultBase(): string {
 }
 
 export const DEFAULTS: Settings = {
-  // Blank, meaning "wherever the bridge is". projtrack binds loopback and sends
-  // no CORS headers, so no browser has ever called it directly: its calls go to
-  // the bridge's /projtrack routes and the two fields are the same address in
-  // every deployment there has been. See projtrackBase.
-  projtrackUrl: '',
   bridgeUrl: defaultBase(),
   token: '',
   pollSpeed: 'normal',
   projectFilter: 'active',
   notify: false,
 };
-
-/**
- * The base for projtrack's calls.
- *
- * Blank means the bridge, which is what the field now defaults to. So does a
- * loopback address entered while the bridge is somewhere else: that is the old
- * default nobody edited, and from a phone or a hosted page it names the device
- * the page is open on rather than the laptop — a request that cannot succeed
- * and whose failure reads as "projtrack is down". The bridge is proxying
- * projtrack in every one of those cases anyway.
- *
- * A loopback projtrack alongside a loopback bridge is left alone: that is the
- * laptop, where both are right.
- */
-export function projtrackBase(s: Settings): string {
-  const named = s.projtrackUrl.trim();
-  if (!named) return s.bridgeUrl;
-  if (isLoopback(named) && !isLoopback(s.bridgeUrl)) return s.bridgeUrl;
-  return named;
-}
 
 // The app is Orcha now, but the storage keys keep the old name on purpose:
 // they address settings already written on Casper's phone. Renaming them

@@ -13,7 +13,7 @@ import type {
   TaskDetail,
   TaskStatus,
 } from './types';
-import { projtrackBase, type Settings } from './settings';
+import type { Settings } from './settings';
 
 /** Thrown for any non-2xx or transport failure; `status` is 0 when the request never landed. */
 export class ApiError extends Error {
@@ -183,33 +183,33 @@ export function apiFailureLabel(err: unknown, hasToken: boolean): string {
 
 export const projtrack = {
   summary: (s: Settings) =>
-    request<Summary>(projtrackBase(s), '/projtrack/summary?status=all', s),
+    request<Summary>(s.bridgeUrl, '/projtrack/summary?status=all', s),
 
   project: (s: Settings, id: number) =>
-    request<ProjectDetail>(projtrackBase(s), `/projtrack/projects/${id}`, s),
+    request<ProjectDetail>(s.bridgeUrl, `/projtrack/projects/${id}`, s),
 
   task: (s: Settings, id: number) =>
-    request<TaskDetail>(projtrackBase(s), `/projtrack/tasks/${id}`, s),
+    request<TaskDetail>(s.bridgeUrl, `/projtrack/tasks/${id}`, s),
 
   setProjectStatus: (s: Settings, id: number, status: ProjectStatus) =>
-    request<ProjectDetail>(projtrackBase(s), `/projtrack/projects/${id}`, s, {
+    request<ProjectDetail>(s.bridgeUrl, `/projtrack/projects/${id}`, s, {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     }),
 
   setTaskStatus: (s: Settings, id: number, status: TaskStatus) =>
-    request<TaskDetail>(projtrackBase(s), `/projtrack/tasks/${id}`, s, {
+    request<TaskDetail>(s.bridgeUrl, `/projtrack/tasks/${id}`, s, {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     }),
 
   addNote: (s: Settings, taskId: number, note: string) =>
-    request<unknown>(projtrackBase(s), `/projtrack/tasks/${taskId}/events`, s, {
+    request<unknown>(s.bridgeUrl, `/projtrack/tasks/${taskId}/events`, s, {
       method: 'POST',
       body: JSON.stringify({ note }),
     }),
 
-  health: (s: Settings) => request<unknown>(projtrackBase(s), '/projtrack/health', s),
+  health: (s: Settings) => request<unknown>(s.bridgeUrl, '/projtrack/health', s),
 };
 
 export type UsageLimit = { name: string; used_percent: number; remaining_percent: number; resets_at: string | null; active?: boolean };

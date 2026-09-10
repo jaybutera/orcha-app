@@ -11,7 +11,6 @@
 
   let { open, onClose }: { open: boolean; onClose: () => void } = $props();
 
-  let projtrackUrl = $state(app.settings.projtrackUrl);
   let bridgeUrl = $state(app.settings.bridgeUrl);
   let token = $state(app.settings.token);
   let speed = $state<PollSpeed>(app.settings.pollSpeed);
@@ -19,19 +18,16 @@
   /** Why notifications are off when the toggle alone does not explain it. */
   let notifyNote = $state<string | null>(null);
 
-  let projtrackTest = $state<{ ok: boolean; text: string } | null>(null);
   let bridgeTest = $state<{ ok: boolean; text: string } | null>(null);
 
   // Re-seed the fields whenever the sheet opens, so a cancel is not sticky.
   $effect(() => {
     if (open) {
-      projtrackUrl = app.settings.projtrackUrl;
       bridgeUrl = app.settings.bridgeUrl;
       token = app.settings.token;
       speed = app.settings.pollSpeed;
       notify = app.settings.notify;
       notifyNote = null;
-      projtrackTest = null;
       bridgeTest = null;
       void describeNotifications();
     }
@@ -74,31 +70,32 @@
     }
   }
 
-  async function testProjtrack() {
-    projtrackTest = null;
-    try {
-      // bridgeUrl too: a blank projtrack field means "wherever the bridge is",
-      // and the bridge being tested is the one typed here, not the saved one.
-      await projtrack.health({ ...app.settings, projtrackUrl, bridgeUrl, token });
-      projtrackTest = { ok: true, text: 'Reachable' };
-    } catch (e) {
-      projtrackTest = { ok: false, text: apiFailureLabel(e, !!token.trim()) };
-    }
-  }
-
+  /**
+   * One address, so one test — but two things behind it, and either can be the
+   * one that is down. A bridge that answers while projtrack does not is a real
+   * state and used to have its own field to find it with; asking for both here
+   * is what keeps that diagnosis after the field is gone.
+   */
   async function testBridge() {
     bridgeTest = null;
+    const at = { ...app.settings, bridgeUrl, token };
     try {
-      await chat.state({ ...app.settings, bridgeUrl, token });
-      bridgeTest = { ok: true, text: 'Reachable' };
+      await chat.state(at);
     } catch (e) {
       bridgeTest = { ok: false, text: apiFailureLabel(e, !!token.trim()) };
+      return;
     }
+    try {
+      await projtrack.health(at);
+    } catch (e) {
+      bridgeTest = { ok: false, text: `bridge ok, projtrack: ${apiFailureLabel(e, !!token.trim())}` };
+      return;
+    }
+    bridgeTest = { ok: true, text: 'Reachable' };
   }
 
   async function done() {
     await app.updateSettings({
-      projtrackUrl: projtrackUrl.trim() || DEFAULTS.projtrackUrl,
       bridgeUrl: bridgeUrl.trim() || DEFAULTS.bridgeUrl,
       token: token.trim(),
       pollSpeed: speed,
@@ -126,17 +123,9 @@
       onTest={testBridge}
       testResult={bridgeTest}
     />
-    <TextField
-      label="projtrack URL"
-      bind:value={projtrackUrl}
-      placeholder="same as Bridge URL"
-      onTest={testProjtrack}
-      testResult={projtrackTest}
-    />
     <p class="t-meta note">
-      projtrack is reached through the bridge, so leave this blank unless it is
-      somewhere else. It is never this device: projtrack answers only on the
-      machine it runs on.
+      One address for everything: projtrack is reached through the bridge, which
+      proxies it, so there is nothing else to point at. Test checks both.
     </p>
     <TextField label="Bearer token" bind:value={token} masked placeholder="none" />
 

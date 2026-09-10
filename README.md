@@ -76,9 +76,8 @@ next launch.
 
 On the phone: open that URL in Safari, Share > Add to Home Screen, and open it
 from the icon. In Settings put the orchestrator's address in Bridge URL and its
-`app_api_token` in Bearer token. Leave projtrack URL blank — it means "wherever
-the bridge is", which is where projtrack is reached from anyway, and an address
-entered there is only ever a way to get it wrong.
+`app_api_token` in Bearer token. That is the whole of it — one address, because
+projtrack is reached through the bridge rather than beside it.
 
 ### Which address the app is pointed at
 
@@ -127,8 +126,7 @@ on either root screen:
 
 | Field | What it is |
 | --- | --- |
-| Bridge URL | The orchestrator daemon's app API. Defaults to the origin the page was served from, which is right whenever that origin also answers the API |
-| projtrack URL | Blank, meaning the bridge. projtrack is proxied through it, so this is the same address in every deployment there has been; a loopback value here is ignored when the bridge is elsewhere, because from a phone it names the phone |
+| Bridge URL | The one address. Panes, chat and projtrack all go through the orchestrator's app API — projtrack is proxied under `/projtrack/*`, since it binds loopback and sends no CORS headers — so there is nothing else to point at. Defaults to the origin the page was served from |
 | Bearer token | `app_api_token` from `~/.config/herdr-orchestrator/config.json` |
 | Live refresh | Poll speed: fast, normal or slow |
 
