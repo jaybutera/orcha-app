@@ -300,3 +300,14 @@ export const chat = {
 
   state: (s: Settings) => request<ChatState>(s.bridgeUrl, '/chat/state', s),
 };
+
+// Sanitized account telemetry only; credentials remain on the coordinator.
+export interface UsageSnapshot {
+  providers: Record<string, {accounts: Array<{
+    observed_at: string; source: string; stale?: boolean; extra_usage_enabled: boolean | null;
+    limits: Array<{name: string; model?: string | null; remaining_percent: number | null; resets_at: string | null}>;
+  }>} >;
+  unavailable: Array<{provider: string; reason: string}>;
+  routing?: {enabled: boolean; decisions: Record<string, {provider?: string; reason: string; blocked?: boolean; at: string}>};
+}
+export const quotaUsage = (s: Settings) => request<UsageSnapshot>(s.bridgeUrl, '/usage?refresh=1', s);

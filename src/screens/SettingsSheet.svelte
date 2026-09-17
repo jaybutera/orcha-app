@@ -1,6 +1,7 @@
 <script lang="ts">
   // Section 5.5. Full-screen sheet; the Test buttons never block closing.
   import Sheet from '../components/Sheet.svelte';
+  import QuotaUsage from '../components/QuotaUsage.svelte';
   import TextField from '../components/TextField.svelte';
   import SegmentedFilter from '../components/SegmentedFilter.svelte';
   import { app } from '../lib/store.svelte';
@@ -117,6 +118,7 @@
   </div>
 
   <div class="body">
+    {#if open}<QuotaUsage />{/if}
     <TextField
       label="Bridge URL"
       bind:value={bridgeUrl}
