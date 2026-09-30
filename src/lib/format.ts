@@ -15,6 +15,18 @@ export function relativeTime(iso: string, now: number = Date.now()): string {
   return new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 }
 
+/** "resets in 2h 5m", or "resets in 3d 4h" once 24 h or more remain. */
+export function resetsIn(iso: string | null, now: number = Date.now()): string {
+  if (!iso) return 'reset time unavailable';
+  const ms = Date.parse(iso) - now;
+  if (Number.isNaN(ms)) return 'reset time unavailable';
+  if (ms <= 0) return 'reset due';
+  const totalHours = Math.floor(ms / 3_600_000);
+  if (totalHours >= 24) return `resets in ${Math.floor(totalHours / 24)}d ${totalHours % 24}h`;
+  const minutes = Math.ceil((ms % 3_600_000) / 60_000);
+  return `resets in ${totalHours ? `${totalHours}h ` : ''}${minutes}m`;
+}
+
 /** "started 43 min ago" style, with the leading verb supplied by the caller. */
 export function since(iso: string, verb: string, now: number = Date.now()): string {
   const rel = relativeTime(iso, now);

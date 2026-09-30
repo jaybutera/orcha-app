@@ -3,6 +3,7 @@ import {
   countsLine,
   liveCountsLine,
   relativeTime,
+  resetsIn,
   statusSpec,
   stripLeadingEmoji,
 } from '../src/lib/format';
@@ -105,5 +106,24 @@ describe('liveCountsLine', () => {
 
   it('still reads a card with no tasks at all', () => {
     expect(liveCountsLine({ ...base, blocked: 0 })).toBe('No tasks yet');
+  });
+});
+
+describe('resetsIn', () => {
+  const at = (ms: number) => new Date(NOW + ms).toISOString();
+  const H = 3_600_000;
+  it('shows minutes under an hour and hours with minutes under a day', () => {
+    expect(resetsIn(at(25 * 60_000), NOW)).toBe('resets in 25m');
+    expect(resetsIn(at(5 * H + 10 * 60_000), NOW)).toBe('resets in 5h 10m');
+  });
+  it('switches to days and hours at 24 h', () => {
+    expect(resetsIn(at(23 * H + 59 * 60_000), NOW)).toBe('resets in 23h 59m');
+    expect(resetsIn(at(24 * H), NOW)).toBe('resets in 1d 0h');
+    expect(resetsIn(at(76 * H + 30 * 60_000), NOW)).toBe('resets in 3d 4h');
+  });
+  it('handles missing, invalid and past times', () => {
+    expect(resetsIn(null, NOW)).toBe('reset time unavailable');
+    expect(resetsIn('nope', NOW)).toBe('reset time unavailable');
+    expect(resetsIn(at(-1000), NOW)).toBe('reset due');
   });
 });

@@ -1,20 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { app } from '../lib/store.svelte';
+  import { resetsIn } from '../lib/format';
   import { apiFailureText, usage, type UsageResponse, type UsageAccount } from '../lib/api';
 
   let data = $state<UsageResponse | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
-
-  function relative(when: string | null) {
-    if (!when) return 'reset time unavailable';
-    const ms = new Date(when).getTime() - Date.now();
-    if (ms <= 0) return 'reset due';
-    const hours = Math.floor(ms / 3_600_000);
-    const minutes = Math.ceil((ms % 3_600_000) / 60_000);
-    return `resets in ${hours ? `${hours}h ` : ''}${minutes}m`;
-  }
 
   async function load(force = false) {
     loading = true;
@@ -55,7 +47,7 @@
             <div class="limit">
               <div class="line"><strong>{limit.name}</strong><span>{limit.remaining_percent}% left</span></div>
               <div class="track" aria-label={`${limit.name}: ${limit.used_percent}% used`}><i style={`width:${Math.min(100, limit.used_percent)}%`}></i></div>
-              <div class="meta"><span>{limit.used_percent}% used</span><span>{relative(limit.resets_at)}</span></div>
+              <div class="meta"><span>{limit.used_percent}% used</span><span>{resetsIn(limit.resets_at)}</span></div>
             </div>
           {/each}
           {#if account.observed_at}<p class="observed">Provider snapshot {new Date(account.observed_at).toLocaleString()}</p>{/if}
