@@ -265,10 +265,11 @@ export const bridge = {
       s
     ),
 
-  send: (s: Settings, paneId: string, text: string) =>
+  /** `shell` runs it as a command, and only where no agent is in the pane. */
+  send: (s: Settings, paneId: string, text: string, shell = false) =>
     request<void>(s.bridgeUrl, `/panes/${encodeURIComponent(paneId)}/send`, s, {
       method: 'POST',
-      body: JSON.stringify({ text }),
+      body: JSON.stringify(shell ? { text, shell } : { text }),
     }),
 
   keys: (s: Settings, paneId: string, keys: string[]) =>
@@ -288,7 +289,7 @@ export const bridge = {
 
   createPane: (
     s: Settings,
-    body: { workspace_id: string; label?: string; kind?: CreatePaneKind }
+    body: { workspace_id: string; machine?: string; label?: string; kind?: CreatePaneKind }
   ) =>
     request<CreatedPane>(s.bridgeUrl, '/panes/create', s, {
       method: 'POST',

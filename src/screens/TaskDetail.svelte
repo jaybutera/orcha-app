@@ -442,7 +442,7 @@
     if (refPending) return;
     pending = [...pending, { text, at: Date.now() }];
     try {
-      await bridge.send(app.settings, paneId, text);
+      await bridge.send(app.settings, paneId, text, isShellPane);
       app.showToast('Sent');
       await readPane();
     } catch (e) {

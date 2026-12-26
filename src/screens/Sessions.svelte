@@ -15,7 +15,7 @@
   import { app } from '../lib/store.svelte';
   import { bridge } from '../lib/api';
   import { statusSpec } from '../lib/format';
-  import { isRemote } from '../lib/pane-id';
+  import { isRemote, machineLabel as labelFor } from '../lib/pane-id';
   import type { CreatePaneKind, Pane, Workspace } from '../lib/types';
 
   let {
@@ -43,7 +43,7 @@
   const RANK: Record<string, number> = { blocked: 0, working: 1, done: 2, idle: 3, unknown: 4 };
 
   function machineLabel(m: string): string {
-    return m === 'local' ? 'MacBook' : m;
+    return labelFor(m, app.machines);
   }
 
   function providerKey(p: Pane): string {
@@ -224,8 +224,10 @@
       workspaces = [...seen.values()].sort((a, b) => a.label.localeCompare(b.label));
     } finally {
       loadingWorkspaces = false;
-      if (!selectedWorkspace && workspaces.length) {
-        selectedWorkspace = workspaces[0].workspace_id;
+      // Ids repeat between computers, so a choice kept from an earlier list is
+      // only good while that list still has it.
+      if (!workspaces.some((w) => w.workspace_id === selectedWorkspace)) {
+        selectedWorkspace = workspaces[0]?.workspace_id ?? '';
       }
     }
   }
@@ -236,6 +238,7 @@
     try {
       const created = await bridge.createPane(app.settings, {
         workspace_id: selectedWorkspace,
+        machine: workspaces.find((w) => w.workspace_id === selectedWorkspace)?.machine,
         label: newLabel.trim() || undefined,
         kind: newKind,
       });
@@ -477,11 +480,11 @@
     </div>
 
     <div class="field">
-      <span class="t-label">Workspace (MacBook)</span>
+      <span class="t-label">Workspace{workspaces.length ? ` (${machineLabel(workspaces[0].machine)})` : ''}</span>
       {#if loadingWorkspaces}
         <p class="t-meta">Loading workspaces…</p>
       {:else if !workspaces.length}
-        <p class="t-meta">No local workspaces found.</p>
+        <p class="t-meta">No workspaces found.</p>
       {:else}
         <div class="ws-list">
           {#each workspaces as ws (ws.workspace_id)}

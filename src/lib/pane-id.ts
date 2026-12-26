@@ -123,3 +123,20 @@ export function isRefUnresolved(
   if (colon <= 0) return false;
   return machines.length === 0;
 }
+
+const KNOWN: Record<string, string> = { macbook: 'MacBook', mini: 'Mac mini', desktop: 'Windows' };
+
+/**
+ * What a person calls a machine.
+ *
+ * `local` means the computer the orchestrator is on, which was the MacBook until
+ * the orchestrator could move. The bridge says which it is; one too old to say
+ * is still on the MacBook.
+ */
+export function machineLabel(
+  name: string,
+  machines: readonly { name: string; label?: string | null }[]
+): string {
+  const given = machines.find((m) => m.name === name)?.label || (name === LOCAL ? 'macbook' : name);
+  return KNOWN[given] ?? given;
+}

@@ -124,6 +124,8 @@ export interface CreatedPane {
 export interface Machine {
   name: string;
   reachable: boolean;
+  /** What to call it. For `local` this is the hub's own name, wherever it runs. */
+  label?: string | null;
 }
 
 export interface PaneRead {

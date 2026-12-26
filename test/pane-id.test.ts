@@ -16,6 +16,7 @@ import {
   machineForRef,
   paneIdForRef,
   parseSessionRef,
+  machineLabel,
 } from '../src/lib/pane-id';
 import { liveTaskStatus, paneIndex } from '../src/lib/live';
 import type { Pane, Task } from '../src/lib/types';
@@ -222,5 +223,19 @@ describe('machineForPaneId', () => {
     expect(machineForPaneId(paneIdForRef('box:w6:p1', machines))).toBe(
       machineForRef('box:w6:p1', machines)
     );
+  });
+});
+
+describe('machineLabel', () => {
+  it('names the computer the orchestrator is on, not always the MacBook', () => {
+    expect(machineLabel('local', [{ name: 'local', label: 'mini' }])).toBe('Mac mini');
+    expect(machineLabel('macbook', [{ name: 'local', label: 'mini' }])).toBe('MacBook');
+  });
+  it('is the MacBook when the bridge is too old to say', () => {
+    expect(machineLabel('local', [{ name: 'local' }])).toBe('MacBook');
+    expect(machineLabel('local', [])).toBe('MacBook');
+  });
+  it('leaves a name it does not know alone', () => {
+    expect(machineLabel('box', [])).toBe('box');
   });
 });
