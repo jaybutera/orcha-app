@@ -85,16 +85,40 @@ export interface Pane {
   /** Which machine the pane is on. 'local' is this laptop. */
   machine: string;
   workspace_id: string;
+  /** Human-readable Herdr workspace name for grouping on mobile. */
+  workspace_label?: string;
+  tab_id?: string | null;
+  tab_label?: string | null;
   label: string;
   cwd: string;
   agent_status: AgentStatus;
   /**
-   * Which agent holds the pane: 'claude', 'codex', or 'unknown'.
+   * Which agent holds the pane: 'claude', 'codex', 'agy', 'shell', or 'unknown'.
    *
    * Optional because a bridge older than this field simply omits it, and the
    * transcript parser copes with either TUI without being told which it has.
    */
   provider?: string;
+  has_agent?: boolean;
+}
+
+export interface Workspace {
+  workspace_id: string;
+  label: string;
+  tab_count: number;
+  pane_count: number;
+  agent_status?: AgentStatus;
+  machine: string;
+}
+
+export type CreatePaneKind = 'shell' | 'claude' | 'codex' | 'agy';
+
+export interface CreatedPane {
+  pane_id: string;
+  machine: string;
+  workspace_id: string;
+  tab_id: string | null;
+  provider: string;
 }
 
 export interface Machine {

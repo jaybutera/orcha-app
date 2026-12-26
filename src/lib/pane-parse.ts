@@ -30,8 +30,18 @@ export type Block =
  */
 const MSG_BULLET = /^[●⏺•]\s?/;
 const TOOL_HEAD = /^[A-Za-z][\w-]*\(/;
+/** AGY draws thought summaries with `○ Thought for …` or `▸ Thought for …`. */
+const AGY_THOUGHT = /^\s*[○▸]\s+(Thought\b.*)$/;
+/** AGY tool summaries are bullet lines with `(ctrl+o to expand)` or counted tool verbs. */
+const AGY_TOOL_HEAD =
+  /\(ctrl\+o to expand\)\s*$|^(?:Ran|Checked|Scheduled|Sent input to|Searched|Listed|Fetched|Read|Edited|Wrote)\s+(?:\(|[\d]+\s+(?:command|commands|task|tasks|timer|timers|file|files|search|searches|edit|edits)\b)/;
+/** Signals that a capture comes from Antigravity CLI (where assistant prose is 2-space indented). */
+const AGY_MARKER =
+  /^\s*(?:[○▸]\s+Thought\b|┃\s|🤖\s|⏳\s)|\(ctrl\+o to expand\)\s*$/;
 /** `❯` is Claude Code's input line, `›` is Codex's. */
 const USER_PROMPT = /^\s*[❯›]\s?(.*)$/;
+/** AGY's echoed user prompt line (requires content so a bare `>` input box is ignored). */
+const AGY_USER_PROMPT = /^>\s+(.+)$/;
 /** Only a corner glyph opens a dialog. A bare `│` also starts every row of a
  *  markdown table the agent printed inside its own prose (observed in a live
  *  pane on 2026-09-06), so matching it would turn tables into DialogCards. */
@@ -47,11 +57,14 @@ const RULE_LINE = /^\s*[─━]{3,}\s*$/;
 // Lines that end the transcript area: input box, status bar, spinner, recap.
 // `›` is Codex's input line, the counterpart of Claude Code's `❯`; without it a
 // Codex message block ran on through the composer and the model/cwd status bar.
-const PANE_FOOTER = /^\s*(?:[─━]{3,}\s*$|[❯›]|⏵|[✻✽✶✳✢]\s|※)/;
+const PANE_FOOTER = /^\s*(?:[─━]{3,}\s*$|[❯›]|>\s*$|⏵|[✻✽✶✳✢]\s|※|┃|🤖|⏳|📅)/;
 
 const PANE_CHROME: RegExp[] = [
   /^\s*[─━]{3,}\s*$/,
   /^\s*⧉/,
+  /^\s*>\s*$/,
+  /^\s*┃/,
+  /^\s*(?:🤖|⏳|📅)/,
   // The placeholder text an empty composer draws inside the input box. It sits
   // on the prompt line, so it reads as something Casper typed; it is the one
   // thing on that line they did not type.
@@ -84,6 +97,7 @@ function toExcerpt(bodyLines: string[]): string {
 
 export function parsePane(paneText: string): Block[] {
   const lines = paneText.split('\n').map((l) => l.replace(/\s+$/, ''));
+  const isAgyPane = lines.some((l) => AGY_MARKER.test(l));
   const blocks: Block[] = [];
   let i = 0;
 
@@ -107,6 +121,15 @@ export function parsePane(paneText: string): Block[] {
       continue;
     }
 
+    // AGY thought summary line (`○ Thought for 14.1s (...)` / `▸ Thought for 13s, 842 tokens`).
+    const agyThought = AGY_THOUGHT.exec(line);
+    if (agyThought) {
+      const head = agyThought[1].replace(/\s*\(ctrl\+o to expand\)\s*$/, '').trim();
+      blocks.push({ kind: 'tool', head, result: [] });
+      i++;
+      continue;
+    }
+
     // Spinner: the live "thinking" line, always last when present.
     const spin = SPINNER_LINE.exec(line);
     if (spin) {
@@ -120,30 +143,24 @@ export function parsePane(paneText: string): Block[] {
     }
 
     // Casper's own prompt, echoed in the pane.
-    const user = USER_PROMPT.exec(line);
+    const user = USER_PROMPT.exec(line) ?? (isAgyPane ? AGY_USER_PROMPT.exec(line) : null);
     if (user) {
       const head = isChrome(user[1]) ? '' : user[1].trim();
       i++;
-      // A prompt longer than the pane is wide wraps, and the continuations are
-      // indented under it with no glyph of their own, so they matched nothing
-      // and fell through to the discard at the bottom of the loop: the reader
-      // saw the first line of their own message and nothing after it. Rare on
-      // Claude Code, where prompts are usually short, and the common case on
-      // Codex, whose composer takes multi-line input.
-      //
-      // Only indented, non-empty, non-chrome lines continue it. A blank line
-      // ends the prompt, which is what keeps the empty composer's own `›` from
-      // swallowing the model and cwd status bar two lines below it.
       const body = [head];
       while (i < lines.length) {
         const next = lines[i];
         if (!next.trim()) break;
         if (!/^\s{2,}\S/.test(next)) break;
         if (isChrome(next) || PANE_FOOTER.test(next)) break;
-        // An indented line that opens with a glyph belongs to whoever draws
-        // that glyph, not to the prompt above it: a reply the TUI indented
-        // under the message it answers is the agent's, and a box is a dialog.
-        if (MSG_BULLET.test(next.trim()) || BOX_OPEN.test(next) || RESULT_LINE.test(next)) break;
+        if (
+          MSG_BULLET.test(next.trim()) ||
+          BOX_OPEN.test(next) ||
+          RESULT_LINE.test(next) ||
+          AGY_THOUGHT.test(next)
+        ) {
+          break;
+        }
         body.push(next.trim());
         i++;
       }
@@ -156,13 +173,21 @@ export function parsePane(paneText: string): Block[] {
     if (MSG_BULLET.test(line)) {
       const head = line.replace(MSG_BULLET, '').trim();
 
-      if (TOOL_HEAD.test(head)) {
-        // "● Bash(…)" — a tool call. The ⎿ lines under it are its result.
+      if (TOOL_HEAD.test(head) || (isAgyPane && AGY_TOOL_HEAD.test(head))) {
+        // "● Bash(…)" or AGY "● Ran 3 commands (…) (ctrl+o to expand)" — a tool call.
+        const cleanHead = head.replace(/\s*\(ctrl\+o to expand\)\s*$/, '').trim();
         const result: string[] = [];
         i++;
         while (i < lines.length) {
           const next = lines[i];
-          if (MSG_BULLET.test(next) || BOX_OPEN.test(next) || PANE_FOOTER.test(next)) break;
+          if (
+            MSG_BULLET.test(next) ||
+            BOX_OPEN.test(next) ||
+            PANE_FOOTER.test(next) ||
+            AGY_THOUGHT.test(next)
+          ) {
+            break;
+          }
           if (RESULT_LINE.test(next)) {
             result.push(next.replace(RESULT_LINE, '').trim());
           } else if (next.trim() && result.length) {
@@ -170,10 +195,13 @@ export function parsePane(paneText: string): Block[] {
             result.push(next.trim());
           } else if (!next.trim()) {
             break;
+          } else if (isAgyPane) {
+            // In AGY, a non-result indented line right after a tool bullet is assistant prose.
+            break;
           }
           i++;
         }
-        blocks.push({ kind: 'tool', head, result });
+        blocks.push({ kind: 'tool', head: cleanHead, result });
         continue;
       }
 
@@ -182,11 +210,41 @@ export function parsePane(paneText: string): Block[] {
       i++;
       while (i < lines.length) {
         const next = lines[i];
-        if (MSG_BULLET.test(next) || BOX_OPEN.test(next) || PANE_FOOTER.test(next)) break;
+        if (
+          MSG_BULLET.test(next) ||
+          BOX_OPEN.test(next) ||
+          PANE_FOOTER.test(next) ||
+          AGY_THOUGHT.test(next)
+        ) {
+          break;
+        }
         body.push(next.replace(/^ {2}/, ''));
         i++;
       }
       const text = toExcerpt(body.filter((l) => !isChrome(l)));
+      if (text) blocks.push({ kind: 'message', text });
+      continue;
+    }
+
+    // In Antigravity CLI, assistant prose paragraphs are 2-space indented without a leading bullet.
+    if (isAgyPane && /^ {2,}\S/.test(line) && !isChrome(line) && !PANE_FOOTER.test(line)) {
+      const body: string[] = [];
+      while (i < lines.length) {
+        const next = lines[i];
+        if (
+          MSG_BULLET.test(next) ||
+          BOX_OPEN.test(next) ||
+          PANE_FOOTER.test(next) ||
+          AGY_THOUGHT.test(next) ||
+          AGY_USER_PROMPT.test(next)
+        ) {
+          break;
+        }
+        if (next.trim() && !/^ {2,}/.test(next)) break;
+        if (!isChrome(next)) body.push(next.replace(/^ {2}/, ''));
+        i++;
+      }
+      const text = toExcerpt(body);
       if (text) blocks.push({ kind: 'message', text });
       continue;
     }

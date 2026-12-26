@@ -4,6 +4,8 @@
 import type {
   ChatMessage,
   ChatState,
+  CreatedPane,
+  CreatePaneKind,
   Machine,
   Pane,
   PaneRead,
@@ -12,6 +14,7 @@ import type {
   Summary,
   TaskDetail,
   TaskStatus,
+  Workspace,
 } from './types';
 import type { Settings } from './settings';
 
@@ -278,6 +281,18 @@ export const bridge = {
     request<void>(s.bridgeUrl, `/panes/${encodeURIComponent(paneId)}/text`, s, {
       method: 'POST',
       body: JSON.stringify({ text }),
+    }),
+
+  workspaces: (s: Settings) =>
+    request<{ workspaces: Workspace[] }>(s.bridgeUrl, '/workspaces', s),
+
+  createPane: (
+    s: Settings,
+    body: { workspace_id: string; label?: string; kind?: CreatePaneKind }
+  ) =>
+    request<CreatedPane>(s.bridgeUrl, '/panes/create', s, {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
 };
 

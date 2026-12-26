@@ -7,6 +7,7 @@
   let {
     title,
     onBack,
+    onAdd,
     onGear,
     onMore,
     subtitle,
@@ -15,6 +16,7 @@
   }: {
     title: string;
     onBack?: () => void;
+    onAdd?: () => void;
     onGear?: () => void;
     onMore?: () => void;
     subtitle?: Snippet;
@@ -36,6 +38,11 @@
     >
       {title}
     </h1>
+    {#if onAdd}
+      <button class="icon-btn" aria-label="New session" onclick={onAdd}>
+        <Icon name="plus" size={22} />
+      </button>
+    {/if}
     {#if onMore}
       <button class="icon-btn" aria-label="More" onclick={onMore}>
         <Icon name="more" size={22} />

@@ -1,16 +1,8 @@
 <script lang="ts">
   /**
-   * Every session the pane bridge is serving, openable.
-   *
-   * The Fleet tab reaches a session through its projtrack task, and the ledger
-   * is not a reliable index of what is running. Measured against the live
-   * daemon on 2026-09-14: of 11 panes the bridge was serving, 5 had no task row
-   * at all (the Codex pane among them) and so had no route into the app; of 22
-   * task session_refs, 16 named panes that no longer existed. This list is the
-   * bridge's own answer instead, so what is on screen is what is running.
-   *
-   * It reuses App's `/panes` poll rather than starting a third one; that poll
-   * already runs for every task status in the app.
+   * Every Herdr pane the bridge is serving — agents (AGY, Claude, Codex) and
+   * plain shells across all reachable machines — searchable, filterable,
+   * groupable by workspace, and openable directly without a projtrack task.
    */
   import Header from '../components/Header.svelte';
   import StatusDot from '../components/StatusDot.svelte';
@@ -19,76 +11,324 @@
   import ErrorBanner from '../components/ErrorBanner.svelte';
   import SectionLabel from '../components/SectionLabel.svelte';
   import SegmentedFilter from '../components/SegmentedFilter.svelte';
+  import Sheet from '../components/Sheet.svelte';
   import { app } from '../lib/store.svelte';
+  import { bridge } from '../lib/api';
   import { statusSpec } from '../lib/format';
   import { isRemote } from '../lib/pane-id';
-  import type { Pane } from '../lib/types';
+  import type { CreatePaneKind, Pane, Workspace } from '../lib/types';
 
   let {
     onOpenSession,
     onBack,
   }: { onOpenSession: (paneId: string) => void; onBack?: () => void } = $props();
 
-  let filter = $state<'active' | 'all'>('active');
+  type Mode = 'workspaces' | 'active' | 'all';
+  let mode = $state<Mode>('workspaces');
+  let query = $state('');
+  let machineFilter = $state<string>('all');
+  let providerFilter = $state<string>('all');
+  /** Workspace group keys (`machine::workspace_id`) the user explicitly toggled. */
+  let toggledGroups = $state<Record<string, boolean>>({});
 
-  /**
-   * Working and blocked first, then the rest.
-   *
-   * A blocked agent is waiting on an answer and a working one is producing
-   * text; both are worth more than an idle pane, and sorting by status keeps
-   * them at the top of a list that is otherwise in whatever order herdr
-   * enumerated its workspaces.
-   */
+  // New-session sheet state.
+  let createOpen = $state(false);
+  let workspaces = $state<Workspace[]>([]);
+  let loadingWorkspaces = $state(false);
+  let selectedWorkspace = $state('');
+  let newKind = $state<CreatePaneKind>('agy');
+  let newLabel = $state('');
+  let creating = $state(false);
+
   const RANK: Record<string, number> = { blocked: 0, working: 1, done: 2, idle: 3, unknown: 4 };
 
-  const sorted = $derived(
-    [...app.panes].sort(
-      (a, b) =>
-        (RANK[a.agent_status] ?? 9) - (RANK[b.agent_status] ?? 9) ||
-        a.pane_id.localeCompare(b.pane_id)
-    )
-  );
+  function machineLabel(m: string): string {
+    return m === 'local' ? 'MacBook' : m;
+  }
 
-  /** "Active" hides the idle panes, which on a busy laptop are most of them. */
-  const shown = $derived(
-    filter === 'all'
-      ? sorted
-      : sorted.filter((p) => p.agent_status === 'working' || p.agent_status === 'blocked')
-  );
+  function providerKey(p: Pane): string {
+    if (p.provider) return p.provider.toLowerCase();
+    if (p.has_agent === false) return 'shell';
+    return 'unknown';
+  }
 
-  const needsYou = $derived(app.panes.filter((p) => p.agent_status === 'blocked').length);
+  function providerLabel(p: Pane): string {
+    const k = providerKey(p);
+    if (k === 'agy') return 'AGY';
+    if (k === 'claude') return 'Claude';
+    if (k === 'codex') return 'Codex';
+    if (k === 'shell') return 'Shell';
+    return '';
+  }
 
-  /** The cwd's last segment: which project this session is in, in one word. */
+  function workspaceName(p: Pane): string {
+    if (p.workspace_label) return p.workspace_label;
+    if (p.label?.includes(' · ')) return p.label.split(' · ')[0];
+    return p.label || p.workspace_id;
+  }
+
+  function paneTitle(p: Pane, grouped = false): string {
+    if (grouped) {
+      if (p.tab_label) return p.tab_label;
+      if (p.label?.includes(' · ')) return p.label.split(' · ').slice(1).join(' · ');
+    }
+    return p.label || p.pane_id;
+  }
+
   function project(p: Pane): string {
-    const parts = (p.cwd ?? '').split('/').filter(Boolean);
+    const parts = (p.cwd ?? '').split(/[\\/]/).filter(Boolean);
     return parts.length ? parts[parts.length - 1] : '';
   }
 
-  /** Shown only for a provider the bridge actually named. */
-  function providerLabel(p: Pane): string {
-    if (p.provider === 'claude') return 'Claude';
-    if (p.provider === 'codex') return 'Codex';
-    return '';
+  const machines = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const p of app.panes) {
+      counts.set(p.machine, (counts.get(p.machine) ?? 0) + 1);
+    }
+    const ordered = [...counts.entries()].sort((a, b) =>
+      a[0] === 'local' ? -1 : b[0] === 'local' ? 1 : a[0].localeCompare(b[0])
+    );
+    return ordered.map(([name, count]) => ({ name, count }));
+  });
+
+  const providers = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const p of app.panes) {
+      if (machineFilter !== 'all' && p.machine !== machineFilter) continue;
+      const k = providerKey(p);
+      if (k !== 'unknown') counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    const order = ['agy', 'claude', 'codex', 'shell'];
+    return order
+      .filter((k) => (counts.get(k) ?? 0) > 0)
+      .map((k) => ({
+        key: k,
+        label: k === 'agy' ? 'AGY' : k === 'claude' ? 'Claude' : k === 'codex' ? 'Codex' : 'Shell',
+        count: counts.get(k) ?? 0,
+      }));
+  });
+
+  const activeCount = $derived(
+    app.panes.filter((p) => p.agent_status === 'working' || p.agent_status === 'blocked').length
+  );
+  const needsYou = $derived(app.panes.filter((p) => p.agent_status === 'blocked').length);
+
+  const normalizedQuery = $derived(query.trim().toLowerCase());
+
+  const filtered = $derived.by(() => {
+    const q = normalizedQuery;
+    return [...app.panes]
+      .filter((p) => {
+        if (machineFilter !== 'all' && p.machine !== machineFilter) return false;
+        if (providerFilter !== 'all' && providerKey(p) !== providerFilter) return false;
+        // Searching searches across every pane so you never miss an idle pane while on Active.
+        if (!q && mode === 'active') {
+          if (p.agent_status !== 'working' && p.agent_status !== 'blocked') return false;
+        }
+        if (q) {
+          const hay = [
+            p.label,
+            p.workspace_label,
+            p.tab_label,
+            p.pane_id,
+            p.machine,
+            p.cwd,
+            providerLabel(p),
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort(
+        (a, b) =>
+          (RANK[a.agent_status] ?? 9) - (RANK[b.agent_status] ?? 9) ||
+          a.pane_id.localeCompare(b.pane_id)
+      );
+  });
+
+  interface WorkspaceGroup {
+    key: string;
+    machine: string;
+    workspaceId: string;
+    name: string;
+    panes: Pane[];
+    bestRank: number;
+    blocked: number;
+    working: number;
+  }
+
+  const groups = $derived.by<WorkspaceGroup[]>(() => {
+    const map = new Map<string, WorkspaceGroup>();
+    for (const p of filtered) {
+      const key = `${p.machine}::${p.workspace_id}`;
+      let g = map.get(key);
+      if (!g) {
+        g = {
+          key,
+          machine: p.machine,
+          workspaceId: p.workspace_id,
+          name: workspaceName(p),
+          panes: [],
+          bestRank: 9,
+          blocked: 0,
+          working: 0,
+        };
+        map.set(key, g);
+      }
+      g.panes.push(p);
+      g.bestRank = Math.min(g.bestRank, RANK[p.agent_status] ?? 9);
+      if (p.agent_status === 'blocked') g.blocked += 1;
+      else if (p.agent_status === 'working') g.working += 1;
+    }
+    return [...map.values()].sort(
+      (a, b) =>
+        a.bestRank - b.bestRank ||
+        (a.machine === 'local' ? -1 : b.machine === 'local' ? 1 : a.machine.localeCompare(b.machine)) ||
+        a.name.localeCompare(b.name)
+    );
+  });
+
+  function isGroupOpen(g: WorkspaceGroup, idx: number): boolean {
+    if (normalizedQuery) return true;
+    if (g.key in toggledGroups) return toggledGroups[g.key];
+    return g.blocked > 0 || g.working > 0 || idx < 2;
+  }
+
+  function toggleGroup(g: WorkspaceGroup, currentlyOpen: boolean) {
+    toggledGroups = { ...toggledGroups, [g.key]: !currentlyOpen };
+  }
+
+  async function openCreateSheet() {
+    createOpen = true;
+    newLabel = '';
+    loadingWorkspaces = true;
+    try {
+      const r = await bridge.workspaces(app.settings);
+      workspaces = r.workspaces ?? [];
+    } catch {
+      // Fallback to local workspaces inferred from the live pane list.
+      const seen = new Map<string, Workspace>();
+      for (const p of app.panes) {
+        if (p.machine !== 'local' || seen.has(p.workspace_id)) continue;
+        seen.set(p.workspace_id, {
+          workspace_id: p.workspace_id,
+          label: workspaceName(p),
+          tab_count: 1,
+          pane_count: 1,
+          machine: 'local',
+        });
+      }
+      workspaces = [...seen.values()].sort((a, b) => a.label.localeCompare(b.label));
+    } finally {
+      loadingWorkspaces = false;
+      if (!selectedWorkspace && workspaces.length) {
+        selectedWorkspace = workspaces[0].workspace_id;
+      }
+    }
+  }
+
+  async function createNewSession() {
+    if (!selectedWorkspace || creating) return;
+    creating = true;
+    try {
+      const created = await bridge.createPane(app.settings, {
+        workspace_id: selectedWorkspace,
+        label: newLabel.trim() || undefined,
+        kind: newKind,
+      });
+      createOpen = false;
+      app.showToast(`Opened ${created.pane_id}`);
+      // Refresh pane list in background so header/status resolves quickly.
+      bridge
+        .panes(app.settings)
+        .then((r) => app.setPanes(r.panes ?? []))
+        .catch(() => {});
+      onOpenSession(created.pane_id);
+    } catch (e) {
+      app.showToast(e instanceof Error ? e.message : 'Could not create tab', 'alert');
+    } finally {
+      creating = false;
+    }
   }
 </script>
 
-<Header title="Sessions" {onBack} />
+<Header title="Sessions" {onBack} onAdd={openCreateSheet} />
 
 <div class="scroll">
   {#if app.bridgeError}
     <ErrorBanner text={app.bridgeError} />
   {/if}
 
+  <div class="search-wrap">
+    <span class="search-icon"><Icon name="search" size={16} /></span>
+    <input
+      class="search-input"
+      type="search"
+      placeholder="Search panes, workspaces, IDs…"
+      bind:value={query}
+      autocapitalize="off"
+      autocomplete="off"
+      spellcheck="false"
+    />
+    {#if query}
+      <button class="clear-btn" type="button" aria-label="Clear search" onclick={() => (query = '')}>
+        <Icon name="close" size={16} />
+      </button>
+    {/if}
+  </div>
+
   <div class="filter">
     <SegmentedFilter
       options={[
-        { value: 'active', label: 'Active' },
+        { value: 'workspaces', label: 'Workspaces' },
+        { value: 'active', label: activeCount ? `Active (${activeCount})` : 'Active' },
         { value: 'all', label: `All (${app.panes.length})` },
       ]}
-      value={filter}
-      onChange={(v) => (filter = v as 'active' | 'all')}
+      value={mode}
+      onChange={(v) => (mode = v as Mode)}
     />
   </div>
+
+  {#if machines.length > 1 || providers.length > 1}
+    <div class="chips" role="group" aria-label="Filter by machine and provider">
+      {#if machines.length > 1}
+        <button
+          type="button"
+          class="pill"
+          class:active={machineFilter === 'all'}
+          onclick={() => (machineFilter = 'all')}
+        >
+          All hosts
+        </button>
+        {#each machines as m (m.name)}
+          <button
+            type="button"
+            class="pill"
+            class:active={machineFilter === m.name}
+            onclick={() => (machineFilter = machineFilter === m.name ? 'all' : m.name)}
+          >
+            {machineLabel(m.name)} <span class="cnt">{m.count}</span>
+          </button>
+        {/each}
+      {/if}
+      {#if machines.length > 1 && providers.length > 1}
+        <span class="sep" aria-hidden="true"></span>
+      {/if}
+      {#each providers as pr (pr.key)}
+        <button
+          type="button"
+          class="pill prov"
+          class:active={providerFilter === pr.key}
+          onclick={() => (providerFilter = providerFilter === pr.key ? 'all' : pr.key)}
+        >
+          {pr.label} <span class="cnt">{pr.count}</span>
+        </button>
+      {/each}
+    </div>
+  {/if}
 
   {#if needsYou}
     <SectionLabel text="{needsYou} waiting on you" />
@@ -96,24 +336,102 @@
 
   {#if !app.panesKnown}
     <p class="t-meta center">Asking the pane bridge…</p>
-  {:else if !shown.length}
+  {:else if !filtered.length}
     <EmptyState
-      text={filter === 'active' && app.panes.length
-        ? 'Nothing is working right now. Tap All to see idle sessions.'
-        : 'The pane bridge is not serving any sessions.'}
+      text={normalizedQuery
+        ? `No sessions match "${query.trim()}".`
+        : mode === 'active' && app.panes.length
+          ? 'Nothing is working right now. Tap Workspaces or All to browse idle panes.'
+          : 'No sessions match the current filters.'}
     />
+  {:else if mode === 'workspaces' && !normalizedQuery}
+    <div class="groups">
+      {#each groups as g, idx (g.key)}
+        {@const open = isGroupOpen(g, idx)}
+        <section class="group">
+          <button
+            type="button"
+            class="group-head"
+            aria-expanded={open}
+            onclick={() => toggleGroup(g, open)}
+          >
+            <span class="caret" class:open><Icon name="forward" size={16} /></span>
+            <span class="g-mid">
+              <span class="t-body g-name">{g.name}</span>
+              <span class="t-meta g-sub">
+                {#if isRemote(g.machine)}<span class="mono">{g.machine}</span> · {/if}
+                {g.panes.length} {g.panes.length === 1 ? 'pane' : 'panes'}
+                {#if g.blocked} · <span class="alert-txt">{g.blocked} needs you</span>{/if}
+                {#if g.working} · <span class="live-txt">{g.working} working</span>{/if}
+              </span>
+            </span>
+            {#if g.blocked}
+              <StatusDot domain="pane" value="blocked" size={9} />
+            {:else if g.working}
+              <StatusDot domain="pane" value="working" size={9} />
+            {/if}
+          </button>
+
+          {#if open}
+            <div class="group-body">
+              {#each g.panes as p (p.pane_id)}
+                <button type="button" class="row nested" onclick={() => onOpenSession(p.pane_id)}>
+                  <span class="glyph">
+                    <StatusDot
+                      domain="pane"
+                      value={providerKey(p) === 'shell' ? 'idle' : p.agent_status}
+                      size={9}
+                    />
+                  </span>
+                  <span class="mid">
+                    <span class="title-line">
+                      <span class="t-body title">{paneTitle(p, true)}</span>
+                      {#if providerLabel(p)}
+                        <span class="badge" class:shell={providerKey(p) === 'shell'} class:agy={providerKey(p) === 'agy'}>
+                          {providerLabel(p)}
+                        </span>
+                      {/if}
+                    </span>
+                    <span class="t-meta sub">
+                      <span class="flag">
+                        {providerKey(p) === 'shell' ? 'Shell' : statusSpec('pane', p.agent_status).label}
+                      </span>
+                      {#if project(p)} · {project(p)}{/if}
+                      · <span class="mono pane">{p.pane_id}</span>
+                    </span>
+                  </span>
+                  <span class="chev"><Icon name="forward" size={18} /></span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </section>
+      {/each}
+    </div>
   {:else}
-    {#each shown as p (p.pane_id)}
-      <button class="row" onclick={() => onOpenSession(p.pane_id)}>
+    {#each filtered as p (p.pane_id)}
+      <button type="button" class="row" onclick={() => onOpenSession(p.pane_id)}>
         <span class="glyph">
-          <StatusDot domain="pane" value={p.agent_status} size={10} />
+          <StatusDot
+            domain="pane"
+            value={providerKey(p) === 'shell' ? 'idle' : p.agent_status}
+            size={10}
+          />
         </span>
         <span class="mid">
-          <span class="t-body title">{p.label || p.pane_id}</span>
+          <span class="title-line">
+            <span class="t-body title">{paneTitle(p, false)}</span>
+            {#if providerLabel(p)}
+              <span class="badge" class:shell={providerKey(p) === 'shell'} class:agy={providerKey(p) === 'agy'}>
+                {providerLabel(p)}
+              </span>
+            {/if}
+          </span>
           <span class="t-meta sub">
-            <span class="flag">{statusSpec('pane', p.agent_status).label}</span>
+            <span class="flag">
+              {providerKey(p) === 'shell' ? 'Shell' : statusSpec('pane', p.agent_status).label}
+            </span>
             {#if isRemote(p.machine)} · <span class="machine mono">{p.machine}</span>{/if}
-            {#if providerLabel(p)} · {providerLabel(p)}{/if}
             {#if project(p)} · {project(p)}{/if}
             · <span class="mono pane">{p.pane_id}</span>
           </span>
@@ -124,19 +442,230 @@
   {/if}
 </div>
 
+<Sheet open={createOpen} onClose={() => (createOpen = false)}>
+  <div class="sheet-body">
+    <div class="sheet-head">
+      <h2 class="t-heading">New Herdr Tab</h2>
+      <button type="button" class="cancel" onclick={() => (createOpen = false)}>Cancel</button>
+    </div>
+
+    <div class="field">
+      <span class="t-label">Start</span>
+      <div class="kind-seg">
+        <SegmentedFilter
+          options={[
+            { value: 'agy', label: 'AGY' },
+            { value: 'claude', label: 'Claude' },
+            { value: 'codex', label: 'Codex' },
+            { value: 'shell', label: 'Shell' },
+          ]}
+          value={newKind}
+          onChange={(v) => (newKind = v as CreatePaneKind)}
+        />
+      </div>
+    </div>
+
+    <div class="field">
+      <label class="t-label" for="new-tab-label">Tab label (optional)</label>
+      <input
+        id="new-tab-label"
+        class="text-in"
+        type="text"
+        placeholder="e.g. Quick fix"
+        bind:value={newLabel}
+      />
+    </div>
+
+    <div class="field">
+      <span class="t-label">Workspace (MacBook)</span>
+      {#if loadingWorkspaces}
+        <p class="t-meta">Loading workspaces…</p>
+      {:else if !workspaces.length}
+        <p class="t-meta">No local workspaces found.</p>
+      {:else}
+        <div class="ws-list">
+          {#each workspaces as ws (ws.workspace_id)}
+            <button
+              type="button"
+              class="ws-opt"
+              class:selected={selectedWorkspace === ws.workspace_id}
+              onclick={() => (selectedWorkspace = ws.workspace_id)}
+            >
+              <span class="t-body ws-name">{ws.label}</span>
+              <span class="t-meta mono">{ws.workspace_id}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+
+    <button
+      type="button"
+      class="create-btn"
+      disabled={!selectedWorkspace || creating}
+      onclick={() => void createNewSession()}
+    >
+      {creating ? 'Opening…' : 'Create & Open'}
+    </button>
+  </div>
+</Sheet>
+
 <style>
   .scroll {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 4px var(--pad-screen) 12px;
+    padding: 4px var(--pad-screen) 20px;
+  }
+  .search-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-chip);
+    padding: 0 12px;
+    min-height: 40px;
+    margin: 4px 0 8px;
+  }
+  .search-wrap:focus-within {
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  .search-icon {
+    color: var(--t-tertiary);
+    display: flex;
+  }
+  .search-input {
+    flex: 1;
+    min-width: 0;
+    font-size: 14px;
+    color: var(--t-primary);
+    padding: 6px 0;
+  }
+  .search-input::placeholder {
+    color: var(--t-tertiary);
+  }
+  .clear-btn {
+    color: var(--t-tertiary);
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    margin-right: -4px;
   }
   .filter {
-    padding: 8px 0 4px;
+    padding: 2px 0 6px;
+  }
+  .chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    padding: 2px 0 8px;
+    scrollbar-width: none;
+  }
+  .chips::-webkit-scrollbar {
+    display: none;
+  }
+  .pill {
+    flex: none;
+    min-height: 30px;
+    padding: 0 10px;
+    border-radius: var(--r-chip);
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    color: var(--t-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .pill.active {
+    background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    color: var(--t-primary);
+  }
+  .pill .cnt {
+    color: var(--t-tertiary);
+    font-weight: 500;
+  }
+  .pill.active .cnt {
+    color: var(--accent);
+  }
+  .sep {
+    flex: none;
+    width: 1px;
+    height: 16px;
+    background: var(--hairline);
+    margin: 0 2px;
   }
   .center {
     text-align: center;
     padding: 32px 0;
+  }
+  .groups {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 4px;
+  }
+  .group {
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-card);
+    overflow: hidden;
+  }
+  .group-head {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 52px;
+    padding: 10px 12px;
+    text-align: left;
+  }
+  .group-head:active {
+    background: var(--surface-2);
+  }
+  .caret {
+    flex: none;
+    color: var(--t-tertiary);
+    display: flex;
+    transition: transform var(--d-fast) var(--ease-out);
+  }
+  .caret.open {
+    transform: rotate(90deg);
+  }
+  .g-mid {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .g-name {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .g-sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .alert-txt {
+    color: var(--c-alert);
+    font-weight: 600;
+  }
+  .live-txt {
+    color: var(--c-live);
+    font-weight: 600;
+  }
+  .group-body {
+    border-top: 1px solid var(--hairline);
+    padding: 0 12px;
   }
   .row {
     display: flex;
@@ -147,6 +676,9 @@
     padding: 10px 0;
     text-align: left;
     border-bottom: 1px solid var(--hairline);
+  }
+  .row.nested:last-child {
+    border-bottom: none;
   }
   .glyph {
     flex: none;
@@ -160,10 +692,36 @@
     flex-direction: column;
     gap: 2px;
   }
+  .title-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
   .title {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    min-width: 0;
+  }
+  .badge {
+    flex: none;
+    font-size: 10.5px;
+    line-height: 14px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    padding: 2px 6px;
+    border-radius: 6px;
+    background: var(--surface-2);
+    border: 1px solid var(--hairline);
+    color: var(--t-secondary);
+  }
+  .badge.agy {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  }
+  .badge.shell {
+    color: var(--t-tertiary);
   }
   .sub {
     overflow: hidden;
@@ -180,5 +738,90 @@
   .chev {
     flex: none;
     color: var(--t-tertiary);
+  }
+
+  /* Create Sheet */
+  .sheet-body {
+    padding: 4px var(--pad-screen) 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    overflow-y: auto;
+  }
+  .sheet-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .sheet-head h2 {
+    margin: 0;
+  }
+  .cancel {
+    color: var(--t-secondary);
+    font-size: 14px;
+    min-height: 36px;
+    padding: 0 4px;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .kind-seg {
+    margin-top: 2px;
+  }
+  .text-in {
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-button);
+    padding: 10px 12px;
+    font-size: 15px;
+    color: var(--t-primary);
+  }
+  .text-in:focus {
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  .ws-list {
+    max-height: 220px;
+    overflow-y: auto;
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-card);
+  }
+  .ws-opt {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 11px 12px;
+    border-bottom: 1px solid var(--hairline);
+    text-align: left;
+  }
+  .ws-opt:last-child {
+    border-bottom: none;
+  }
+  .ws-opt.selected {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+  }
+  .ws-opt.selected .ws-name {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .ws-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .create-btn {
+    min-height: 46px;
+    border-radius: var(--r-button);
+    background: var(--accent);
+    color: #fff;
+    font-weight: 600;
+    font-size: 15px;
+  }
+  .create-btn:disabled {
+    opacity: 0.45;
   }
 </style>

@@ -26,7 +26,10 @@
   .seg {
     position: relative;
     display: grid;
-    grid-template-columns: repeat(var(--count), 1fr);
+    /* minmax(0, 1fr), not 1fr: a bare 1fr floors at the label's width, so
+       "Dormant" took a wider column than the pill (sized as an equal share)
+       could cover. */
+    grid-template-columns: repeat(var(--count), minmax(0, 1fr));
     background: var(--surface);
     border: 1px solid var(--hairline);
     border-radius: var(--r-chip);
@@ -49,7 +52,7 @@
     position: relative;
     z-index: 1;
     min-height: 38px;
-    padding: 0 10px;
+    padding: 0 4px;
     font-size: 13px;
     font-weight: 600;
     color: var(--t-secondary);

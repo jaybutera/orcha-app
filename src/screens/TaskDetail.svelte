@@ -329,9 +329,14 @@
       const r = await bridge.read(app.settings, paneId, paneLines);
       // Re-render only when the text actually changed (section 5.3a).
       if (r.text !== paneText) {
+        // The first transcript jumps; only later output glides in. Smoothing
+        // the first one animated the whole scrollback past the reader, and in
+        // a backgrounded window, where Chrome runs no animation frames, it
+        // never arrived at all: the screen opened at the oldest line.
+        const first = !paneText;
         paneText = r.text;
         await tick();
-        if (atBottom) scrollToBottom(true);
+        if (atBottom) scrollToBottom(!first);
       }
       paneStatus = r.agent_status;
       paneGone = false;
@@ -576,9 +581,12 @@
    * the agent's own name where it set one and the workspace label otherwise;
    * the pane id is the last resort, and is at least unambiguous.
    */
+  const currentPane = $derived(bridgePaneId ? app.paneIndex.get(bridgePaneId) : undefined);
+  const isShellPane = $derived(currentPane?.provider === 'shell' || currentPane?.has_agent === false);
+
   const screenTitle = $derived.by(() => {
     if (!sessionOnly) return task?.title ?? '';
-    return app.paneIndex.get(bridgePaneId)?.label || paneLabel || bridgePaneId;
+    return currentPane?.label || paneLabel || bridgePaneId;
   });
 </script>
 
@@ -701,7 +709,7 @@
       />
     {/if}
     <Composer
-      placeholder="Message this session…"
+      placeholder={isShellPane ? 'Run shell command…' : 'Message this session…'}
       disabled={paneReallyGone || refPending}
       onSend={sendText}
       onFocusChange={onComposerFocus}

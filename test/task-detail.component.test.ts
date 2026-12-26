@@ -779,6 +779,38 @@ describe('reading further back than the live poll window', () => {
     expect(screen.getByText('Start of available scrollback')).toBeTruthy();
   });
 
+  // A smooth scroll on the first transcript animated the whole scrollback past
+  // the reader, and in a backgrounded window never finished: the screen opened
+  // at the oldest line with "latest" offered. The first read jumps; later
+  // output still glides.
+  it('opens at the newest line instantly and glides only for later output', async () => {
+    const scrollTo = vi.fn();
+    const had = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTo');
+    Object.defineProperty(HTMLElement.prototype, 'scrollTo', { value: scrollTo, configurable: true });
+    try {
+      draw();
+      await flush();
+      expect(scrollTo).toHaveBeenCalled();
+      expect(scrollTo.mock.calls.every((c) => c[0].behavior === 'auto')).toBe(true);
+
+      scrollTo.mockClear();
+      reads.mockResolvedValue({
+        pane_id: 'box/wC:p1',
+        machine: 'box',
+        agent_status: 'working',
+        read_at: '2026-09-07T19:56:25Z',
+        text: '● Now the sendrawtransaction handler:\n● And the next line.',
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      await flush();
+      expect(scrollTo).toHaveBeenCalled();
+      expect(scrollTo.mock.calls.at(-1)![0].behavior).toBe('smooth');
+    } finally {
+      if (had) Object.defineProperty(HTMLElement.prototype, 'scrollTo', had);
+      else delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
+    }
+  });
+
   // Nothing to go back from until the first read lands: offering it against an
   // empty screen would read as a second "Reading pane…".
   it('offers nothing until there is a transcript', async () => {

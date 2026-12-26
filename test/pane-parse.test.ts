@@ -200,3 +200,39 @@ describe('a prompt that wrapped across lines', () => {
     expect(users.some((u) => u.text.includes('Ask Codex to do anything'))).toBe(false);
   });
 });
+
+describe('an Antigravity (AGY) pane', () => {
+  const sample = [
+    '> check railway deployments',
+    '',
+    '○ Thought for 14.1s (Checking live deployments across all three services...)',
+    '● Ran 3 commands (railway deployment list ...) (ctrl+o to expand)',
+    '▸ Thought for 11s, 616 tokens',
+    '',
+    '  All three services are deployed and verified working.',
+    '',
+    '────────────────────────────────────────────────────',
+    '>',
+    '────────────────────────────────────────────────────',
+    '🤖 Gemini 4 Carbon (High)',
+    '⏳ 85.0% rem | 🔄 Reset: now',
+  ].join('\n');
+
+  it('parses AGY user prompts, thoughts/tools, and 2-space assistant prose without footer chrome', () => {
+    const blocks = parsePane(sample);
+    expect(blocks.some((b) => b.kind === 'raw')).toBe(false);
+    expect(blocks.find((b) => b.kind === 'user')).toEqual({
+      kind: 'user',
+      text: 'check railway deployments',
+    });
+    const tools = blocks.filter((b) => b.kind === 'tool') as { head: string }[];
+    expect(tools.length).toBeGreaterThanOrEqual(3);
+    expect(tools.some((t) => t.head.includes('Ran 3 commands') && !t.head.includes('ctrl+o'))).toBe(
+      true
+    );
+    const messages = blocks.filter((b) => b.kind === 'message') as { text: string }[];
+    expect(messages).toHaveLength(1);
+    expect(messages[0].text).toContain('All three services are deployed');
+    expect(messages[0].text).not.toContain('Gemini 4 Carbon');
+  });
+});
