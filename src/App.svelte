@@ -10,7 +10,7 @@
   import Chat from './screens/Chat.svelte';
   import Usage from './screens/Usage.svelte';
   import SettingsSheet from './screens/SettingsSheet.svelte';
-  import { app } from './lib/store.svelte';
+  import { app, type FleetRoot } from './lib/store.svelte';
   import { apiFailureText, bridge, projtrack } from './lib/api';
   import { paneIdForRef } from './lib/pane-id';
   import { startChatWatch } from './lib/chat-watch';
@@ -21,12 +21,23 @@
   let composerFocused = $state(false);
 
   const route = $derived(app.route);
+  const fleetRoot = $derived(app.fleetRoot);
   // The bottom bar hides on Task detail and whenever a composer has focus (3.1).
   const hideBar = $derived(
     route.screen === 'task' || route.screen === 'session' || composerFocused
   );
 
+  function selectFleetRoot(root: FleetRoot) {
+    app.setFleetRoot(root);
+  }
+
   function openProject(id: number) {
+    if (wide) {
+      app.transition(() => {
+        app.stack = [{ screen: 'projects' }, { screen: 'project', projectId: id }];
+      });
+      return;
+    }
     app.push({ screen: 'project', projectId: id });
   }
 
@@ -34,11 +45,13 @@
     app.push({ screen: 'task', taskId: task.id, projectId: task.project_id });
   }
 
-  function openSessions() {
-    app.push({ screen: 'sessions' });
-  }
-
   function openSession(paneId: string) {
+    if (wide && fleetRoot === 'sessions') {
+      app.transition(() => {
+        app.stack = [{ screen: 'sessions' }, { screen: 'session', paneId }];
+      });
+      return;
+    }
     app.push({ screen: 'session', paneId });
   }
 
@@ -133,7 +146,11 @@
       }
       try {
         const m = await bridge.machines(app.settings);
-        app.setMachines(m.machines ?? []);
+        app.setMachines(m.machines ?? [], {
+          capabilities: m.capabilities,
+          features: m.features,
+          multi_machine_tabs: m.multi_machine_tabs,
+        });
       } catch {
         // A bridge without /machines is an older one. The machines named by
         // the panes themselves still come through, so a session on another
@@ -161,6 +178,7 @@
   const selectedProjectId = $derived(
     route.screen === 'project' || route.screen === 'task' ? route.projectId : undefined
   );
+  const selectedPaneId = $derived(route.screen === 'session' ? route.paneId : undefined);
 </script>
 
 <AppShell {hideBar}>
@@ -173,10 +191,22 @@
   {:else if app.tab === 'usage'}
     <div class="pane full"><Usage /></div>
   {:else if wide}
-    <!-- 3.3 master-detail: Projects at 320px, detail in the second column. -->
+    <!-- 3.3 master-detail: active Fleet root (Sessions by default, or Projects) at 320px, detail in the second column. -->
     <div class="split">
       <div class="master">
-        <Projects onOpenProject={openProject} onOpenSessions={openSessions} selectedId={selectedProjectId} />
+        {#if fleetRoot === 'projects'}
+          <Projects
+            onOpenProject={openProject}
+            onSelectRoot={selectFleetRoot}
+            selectedId={selectedProjectId}
+          />
+        {:else}
+          <Sessions
+            onOpenSession={openSession}
+            onSelectRoot={selectFleetRoot}
+            selectedPaneId={selectedPaneId}
+          />
+        {/if}
       </div>
       <div class="detail">
         {#if route.screen === 'task'}
@@ -195,8 +225,6 @@
               onComposerFocus={(f) => (composerFocused = f)}
             />
           {/key}
-        {:else if route.screen === 'sessions'}
-          <Sessions onOpenSession={openSession} onBack={() => app.pop()} />
         {:else if route.screen === 'project'}
           {#key route.projectId}
             <ProjectDetail
@@ -206,14 +234,16 @@
             />
           {/key}
         {:else}
-          <EmptyState text="Select a project" />
+          <EmptyState text={fleetRoot === 'projects' ? 'Select a project' : 'Select a session'} />
         {/if}
       </div>
     </div>
   {:else}
     <div class="pane full">
-      {#if route.screen === 'projects'}
-        <Projects onOpenProject={openProject} onOpenSessions={openSessions} />
+      {#if route.screen === 'sessions'}
+        <Sessions onOpenSession={openSession} onSelectRoot={selectFleetRoot} />
+      {:else if route.screen === 'projects'}
+        <Projects onOpenProject={openProject} onSelectRoot={selectFleetRoot} />
       {:else if route.screen === 'project'}
         {#key route.projectId}
           <div class="pushed">
@@ -234,10 +264,6 @@
             />
           </div>
         {/key}
-      {:else if route.screen === 'sessions'}
-        <div class="pushed">
-          <Sessions onOpenSession={openSession} onBack={() => app.pop()} />
-        </div>
       {:else if route.screen === 'session'}
         {#key route.paneId}
           <div class="pushed">

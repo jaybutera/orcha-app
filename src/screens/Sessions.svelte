@@ -5,6 +5,7 @@
    * groupable by workspace, and openable directly without a projtrack task.
    */
   import Header from '../components/Header.svelte';
+  import FleetRootSwitch from '../components/FleetRootSwitch.svelte';
   import StatusDot from '../components/StatusDot.svelte';
   import Icon from '../components/Icon.svelte';
   import EmptyState from '../components/EmptyState.svelte';
@@ -12,16 +13,32 @@
   import SectionLabel from '../components/SectionLabel.svelte';
   import SegmentedFilter from '../components/SegmentedFilter.svelte';
   import Sheet from '../components/Sheet.svelte';
-  import { app } from '../lib/store.svelte';
-  import { bridge } from '../lib/api';
+  import { app, type FleetRoot } from '../lib/store.svelte';
+  import { ApiError, bridge } from '../lib/api';
   import { statusSpec } from '../lib/format';
-  import { isRemote, machineLabel as labelFor } from '../lib/pane-id';
+  import { LOCAL, isRemote, machineLabel as labelFor } from '../lib/pane-id';
+  import {
+    advertisesMultiMachineTabs,
+    defaultCreateMachine,
+    isInboxWorkspace,
+    isMultiMachineExplicitlyDisabled,
+    orderedMachinesForPicker,
+    validateCreatedPane,
+    validateWorkspacesResponse,
+  } from '../lib/workspace-picker';
   import type { CreatePaneKind, Pane, Workspace } from '../lib/types';
 
   let {
     onOpenSession,
     onBack,
-  }: { onOpenSession: (paneId: string) => void; onBack?: () => void } = $props();
+    onSelectRoot,
+    selectedPaneId,
+  }: {
+    onOpenSession: (paneId: string) => void;
+    onBack?: () => void;
+    onSelectRoot?: (root: FleetRoot) => void;
+    selectedPaneId?: string;
+  } = $props();
 
   type Mode = 'workspaces' | 'active' | 'all';
   let mode = $state<Mode>('workspaces');
@@ -35,10 +52,15 @@
   let createOpen = $state(false);
   let workspaces = $state<Workspace[]>([]);
   let loadingWorkspaces = $state(false);
+  let workspaceError = $state<string | null>(null);
+  let selectedMachine = $state<string>(LOCAL);
   let selectedWorkspace = $state('');
+  let workspacesConfirmedMultiMachine = $state(false);
   let newKind = $state<CreatePaneKind>('agy');
   let newLabel = $state('');
   let creating = $state(false);
+  /** Monotonic token so slow out-of-order workspace replies are always discarded. */
+  let workspaceLoadSeq = 0;
 
   const RANK: Record<string, number> = { blocked: 0, working: 1, done: 2, idle: 3, unknown: 4 };
 
@@ -201,55 +223,161 @@
     toggledGroups = { ...toggledGroups, [g.key]: !currentlyOpen };
   }
 
-  async function openCreateSheet() {
-    createOpen = true;
-    newLabel = '';
+  const pickerMachines = $derived(orderedMachinesForPicker(app.machines));
+  const multiMachineEnabled = $derived(
+    pickerMachines.length > 1 &&
+      !isMultiMachineExplicitlyDisabled(app.machinesMeta) &&
+      (advertisesMultiMachineTabs(app.machines, app.machinesMeta) ||
+        workspacesConfirmedMultiMachine)
+  );
+  const selectedMachineInfo = $derived(
+    pickerMachines.find((m) => m.name === selectedMachine)
+  );
+  const selectedMachineOffline = $derived(selectedMachineInfo?.reachable === false);
+  const selectedWorkspaceEntry = $derived(
+    workspaces.find(
+      (w) => w.workspace_id === selectedWorkspace && w.machine === selectedMachine
+    )
+  );
+  const canCreate = $derived(
+    Boolean(selectedWorkspaceEntry) &&
+      !loadingWorkspaces &&
+      !workspaceError &&
+      !selectedMachineOffline &&
+      !creating
+  );
+
+  function closeCreateSheet() {
+    workspaceLoadSeq += 1;
+    createOpen = false;
+    loadingWorkspaces = false;
+  }
+
+  async function loadWorkspacesFor(machine: string, useMachineParam: boolean) {
+    const seq = ++workspaceLoadSeq;
+    workspaces = [];
+    selectedWorkspace = '';
+    workspaceError = null;
+
+    const info = app.machines.find((m) => m.name === machine);
+    if (info && info.reachable === false) {
+      loadingWorkspaces = false;
+      workspaceError = `${machineLabel(machine)} is offline — pick another computer or wait for it to reconnect.`;
+      return;
+    }
+
     loadingWorkspaces = true;
     try {
-      const r = await bridge.workspaces(app.settings);
-      workspaces = r.workspaces ?? [];
-    } catch {
-      // Fallback to local workspaces inferred from the live pane list.
-      const seen = new Map<string, Workspace>();
-      for (const p of app.panes) {
-        if (p.machine !== 'local' || seen.has(p.workspace_id)) continue;
-        seen.set(p.workspace_id, {
-          workspace_id: p.workspace_id,
-          label: workspaceName(p),
-          tab_count: 1,
-          pane_count: 1,
-          machine: 'local',
-        });
+      const r = await bridge.workspaces(app.settings, useMachineParam ? machine : undefined);
+      if (seq !== workspaceLoadSeq || !createOpen) return;
+
+      const checked = validateWorkspacesResponse(
+        r,
+        useMachineParam ? machine : undefined,
+        app.machines
+      );
+      if (!checked.ok) {
+        workspaces = [];
+        selectedWorkspace = '';
+        workspaceError = checked.error;
+        return;
       }
-      workspaces = [...seen.values()].sort((a, b) => a.label.localeCompare(b.label));
-    } finally {
-      loadingWorkspaces = false;
-      // Ids repeat between computers, so a choice kept from an earlier list is
-      // only good while that list still has it.
-      if (!workspaces.some((w) => w.workspace_id === selectedWorkspace)) {
+
+      if (checked.confirmedMultiMachine && !isMultiMachineExplicitlyDisabled(app.machinesMeta)) {
+        workspacesConfirmedMultiMachine = true;
+      }
+      selectedMachine = checked.machine;
+      workspaces = checked.workspaces;
+      selectedWorkspace = checked.workspaces[0]?.workspace_id ?? '';
+    } catch (err) {
+      if (seq !== workspaceLoadSeq || !createOpen) return;
+
+      // Only legacy single-host hubs lacking `/workspaces` (404/501) fall back
+      // to inferring local workspaces from live panes. Remote hosts and outages
+      // always fail closed so we never silently misroute to another computer.
+      const legacyMissingRoute =
+        !useMachineParam &&
+        machine === LOCAL &&
+        err instanceof ApiError &&
+        (err.status === 404 || err.status === 501);
+
+      if (legacyMissingRoute) {
+        const seen = new Map<string, Workspace>();
+        for (const p of app.panes) {
+          if (p.machine !== LOCAL || seen.has(p.workspace_id)) continue;
+          const ws: Workspace = {
+            workspace_id: p.workspace_id,
+            label: workspaceName(p),
+            tab_count: 1,
+            pane_count: 1,
+            machine: LOCAL,
+          };
+          if (!isInboxWorkspace(ws)) seen.set(p.workspace_id, ws);
+        }
+        workspaces = [...seen.values()].sort((a, b) => a.label.localeCompare(b.label));
         selectedWorkspace = workspaces[0]?.workspace_id ?? '';
+      } else {
+        workspaces = [];
+        selectedWorkspace = '';
+        workspaceError =
+          err instanceof Error && err.message
+            ? err.message
+            : `Could not load workspaces on ${machineLabel(machine)}.`;
       }
+    } finally {
+      if (seq === workspaceLoadSeq) loadingWorkspaces = false;
     }
   }
 
+  async function openCreateSheet() {
+    createOpen = true;
+    newLabel = '';
+    workspacesConfirmedMultiMachine = false;
+    const advertised = advertisesMultiMachineTabs(app.machines, app.machinesMeta);
+    const initialMachine = defaultCreateMachine(app.machines, advertised);
+    selectedMachine = initialMachine;
+    await loadWorkspacesFor(initialMachine, advertised);
+  }
+
+  function selectMachine(machine: string) {
+    if (!multiMachineEnabled || machine === selectedMachine) return;
+    selectedMachine = machine;
+    void loadWorkspacesFor(machine, true);
+  }
+
   async function createNewSession() {
-    if (!selectedWorkspace || creating) return;
+    const chosen = selectedWorkspaceEntry;
+    if (!chosen || !canCreate) return;
+    const targetMachine = chosen.machine;
     creating = true;
     try {
-      const created = await bridge.createPane(app.settings, {
-        workspace_id: selectedWorkspace,
-        machine: workspaces.find((w) => w.workspace_id === selectedWorkspace)?.machine,
+      const payload: {
+        workspace_id: string;
+        machine?: string;
+        label?: string;
+        kind?: CreatePaneKind;
+      } = {
+        workspace_id: chosen.workspace_id,
         label: newLabel.trim() || undefined,
         kind: newKind,
-      });
-      createOpen = false;
-      app.showToast(`Opened ${created.pane_id}`);
+      };
+      if (multiMachineEnabled) {
+        payload.machine = targetMachine;
+      }
+      const created = await bridge.createPane(app.settings, payload);
+      const checked = validateCreatedPane(created, targetMachine, app.machines);
+      if (!checked.ok) {
+        app.showToast(checked.error, 'alert');
+        return;
+      }
+      closeCreateSheet();
+      app.showToast(`Opened ${checked.paneId}`);
       // Refresh pane list in background so header/status resolves quickly.
       bridge
         .panes(app.settings)
         .then((r) => app.setPanes(r.panes ?? []))
         .catch(() => {});
-      onOpenSession(created.pane_id);
+      onOpenSession(checked.paneId);
     } catch (e) {
       app.showToast(e instanceof Error ? e.message : 'Could not create tab', 'alert');
     } finally {
@@ -258,7 +386,16 @@
   }
 </script>
 
-<Header title="Sessions" {onBack} onAdd={openCreateSheet} />
+<Header
+  title="Sessions"
+  {onBack}
+  onAdd={openCreateSheet}
+  onGear={onBack ? undefined : () => (app.settingsOpen = true)}
+/>
+
+{#if onSelectRoot}
+  <FleetRootSwitch value="sessions" onChange={onSelectRoot} />
+{/if}
 
 <div class="scroll">
   {#if app.bridgeError}
@@ -378,7 +515,12 @@
           {#if open}
             <div class="group-body">
               {#each g.panes as p (p.pane_id)}
-                <button type="button" class="row nested" onclick={() => onOpenSession(p.pane_id)}>
+                <button
+                  type="button"
+                  class="row nested"
+                  class:selected={selectedPaneId === p.pane_id}
+                  onclick={() => onOpenSession(p.pane_id)}
+                >
                   <span class="glyph">
                     <StatusDot
                       domain="pane"
@@ -413,7 +555,12 @@
     </div>
   {:else}
     {#each filtered as p (p.pane_id)}
-      <button type="button" class="row" onclick={() => onOpenSession(p.pane_id)}>
+      <button
+        type="button"
+        class="row"
+        class:selected={selectedPaneId === p.pane_id}
+        onclick={() => onOpenSession(p.pane_id)}
+      >
         <span class="glyph">
           <StatusDot
             domain="pane"
@@ -445,11 +592,43 @@
   {/if}
 </div>
 
-<Sheet open={createOpen} onClose={() => (createOpen = false)}>
+<Sheet open={createOpen} onClose={closeCreateSheet}>
   <div class="sheet-body">
     <div class="sheet-head">
       <h2 class="t-heading">New Herdr Tab</h2>
-      <button type="button" class="cancel" onclick={() => (createOpen = false)}>Cancel</button>
+      <button type="button" class="cancel" onclick={closeCreateSheet}>Cancel</button>
+    </div>
+
+    <div class="field">
+      <span class="t-label">Computer</span>
+      {#if multiMachineEnabled}
+        <div class="host-chips" role="radiogroup" aria-label="Target computer">
+          {#each pickerMachines as m (m.name)}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={selectedMachine === m.name}
+              class="host-pill"
+              class:active={selectedMachine === m.name}
+              class:offline={!m.reachable}
+              onclick={() => selectMachine(m.name)}
+            >
+              <span class="host-dot" class:on={m.reachable} aria-hidden="true"></span>
+              <span>{machineLabel(m.name)}</span>
+              {#if !m.reachable}
+                <span class="offline-tag">Offline</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {:else}
+        <div class="host-locked">
+          <span class="t-body host-locked-name">{machineLabel(selectedMachine)}</span>
+          {#if pickerMachines.length > 1}
+            <span class="t-meta">Hub only opens new tabs on {machineLabel(selectedMachine)}</span>
+          {/if}
+        </div>
+      {/if}
     </div>
 
     <div class="field">
@@ -480,18 +659,31 @@
     </div>
 
     <div class="field">
-      <span class="t-label">Workspace{workspaces.length ? ` (${machineLabel(workspaces[0].machine)})` : ''}</span>
+      <span class="t-label">Workspace ({machineLabel(selectedMachine)})</span>
       {#if loadingWorkspaces}
-        <p class="t-meta">Loading workspaces…</p>
+        <p class="t-meta">Loading workspaces on {machineLabel(selectedMachine)}…</p>
+      {:else if workspaceError}
+        <div class="ws-err" role="alert">
+          <p class="t-meta err-text">{workspaceError}</p>
+          {#if !selectedMachineOffline}
+            <button
+              type="button"
+              class="retry-link"
+              onclick={() => void loadWorkspacesFor(selectedMachine, multiMachineEnabled)}
+            >
+              Retry
+            </button>
+          {/if}
+        </div>
       {:else if !workspaces.length}
-        <p class="t-meta">No workspaces found.</p>
+        <p class="t-meta">No eligible workspaces found on {machineLabel(selectedMachine)}.</p>
       {:else}
         <div class="ws-list">
-          {#each workspaces as ws (ws.workspace_id)}
+          {#each workspaces as ws (`${ws.machine}::${ws.workspace_id}`)}
             <button
               type="button"
               class="ws-opt"
-              class:selected={selectedWorkspace === ws.workspace_id}
+              class:selected={selectedWorkspace === ws.workspace_id && ws.machine === selectedMachine}
               onclick={() => (selectedWorkspace = ws.workspace_id)}
             >
               <span class="t-body ws-name">{ws.label}</span>
@@ -505,10 +697,10 @@
     <button
       type="button"
       class="create-btn"
-      disabled={!selectedWorkspace || creating}
+      disabled={!canCreate}
       onclick={() => void createNewSession()}
     >
-      {creating ? 'Opening…' : 'Create & Open'}
+      {creating ? 'Opening…' : `Create & Open on ${machineLabel(selectedMachine)}`}
     </button>
   </div>
 </Sheet>
@@ -683,6 +875,15 @@
   .row.nested:last-child {
     border-bottom: none;
   }
+  .row.selected {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border-radius: 10px;
+    padding-left: 8px;
+    padding-right: 8px;
+    margin-left: -8px;
+    margin-right: -8px;
+    width: calc(100% + 16px);
+  }
   .glyph {
     flex: none;
     display: flex;
@@ -769,6 +970,83 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+  .host-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .host-pill {
+    min-height: 38px;
+    padding: 0 12px;
+    border-radius: var(--r-chip);
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    color: var(--t-secondary);
+    font-size: 13px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .host-pill.active {
+    background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    color: var(--t-primary);
+  }
+  .host-pill.offline {
+    opacity: 0.72;
+  }
+  .host-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--c-dead);
+    flex: none;
+  }
+  .host-dot.on {
+    background: var(--c-live);
+  }
+  .offline-tag {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--t-tertiary);
+  }
+  .host-locked {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 9px 12px;
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-button);
+  }
+  .host-locked-name {
+    font-weight: 600;
+  }
+  .ws-err {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    background: color-mix(in srgb, var(--c-alert) 10%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--c-alert) 35%, transparent);
+    border-radius: var(--r-button);
+  }
+  .err-text {
+    margin: 0;
+    color: var(--c-alert);
+  }
+  .retry-link {
+    flex: none;
+    color: var(--accent);
+    font-size: 13px;
+    font-weight: 600;
+    min-height: 32px;
+    padding: 0 6px;
   }
   .kind-seg {
     margin-top: 2px;

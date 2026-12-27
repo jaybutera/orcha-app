@@ -6,7 +6,7 @@ import type {
   ChatState,
   CreatedPane,
   CreatePaneKind,
-  Machine,
+  MachinesResponse,
   Pane,
   PaneRead,
   ProjectDetail,
@@ -14,7 +14,7 @@ import type {
   Summary,
   TaskDetail,
   TaskStatus,
-  Workspace,
+  WorkspacesResponse,
 } from './types';
 import type { Settings } from './settings';
 
@@ -253,7 +253,7 @@ export const bridge = {
   panes: (s: Settings) => request<{ panes: Pane[] }>(s.bridgeUrl, '/panes', s),
 
   /** Which machines the bridge can reach, for showing one as offline. */
-  machines: (s: Settings) => request<{ machines: Machine[] }>(s.bridgeUrl, '/machines', s),
+  machines: (s: Settings) => request<MachinesResponse>(s.bridgeUrl, '/machines', s),
 
   pane: (s: Settings, paneId: string) =>
     request<Pane>(s.bridgeUrl, `/panes/${encodeURIComponent(paneId)}`, s),
@@ -284,8 +284,12 @@ export const bridge = {
       body: JSON.stringify({ text }),
     }),
 
-  workspaces: (s: Settings) =>
-    request<{ workspaces: Workspace[] }>(s.bridgeUrl, '/workspaces', s),
+  workspaces: (s: Settings, machine?: string) =>
+    request<WorkspacesResponse>(
+      s.bridgeUrl,
+      machine ? `/workspaces?machine=${encodeURIComponent(machine)}` : '/workspaces',
+      s
+    ),
 
   createPane: (
     s: Settings,
