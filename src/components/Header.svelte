@@ -38,20 +38,24 @@
     >
       {title}
     </h1>
-    {#if onAdd}
-      <button class="icon-btn" aria-label="New session" onclick={onAdd}>
-        <Icon name="plus" size={22} />
-      </button>
-    {/if}
-    {#if onMore}
-      <button class="icon-btn" aria-label="More" onclick={onMore}>
-        <Icon name="more" size={22} />
-      </button>
-    {/if}
-    {#if onGear}
-      <button class="icon-btn gear" aria-label="Settings" onclick={onGear}>
-        <Icon name="settings" size={22} />
-      </button>
+    {#if onAdd || onMore || onGear}
+      <div class="actions">
+        {#if onAdd}
+          <button class="icon-btn" aria-label="New session" onclick={onAdd}>
+            <Icon name="plus" size={22} />
+          </button>
+        {/if}
+        {#if onMore}
+          <button class="icon-btn" aria-label="More" onclick={onMore}>
+            <Icon name="more" size={22} />
+          </button>
+        {/if}
+        {#if onGear}
+          <button class="icon-btn gear" aria-label="Settings" onclick={onGear}>
+            <Icon name="settings" size={22} />
+          </button>
+        {/if}
+      </div>
     {/if}
   </div>
   {#if subtitle}
@@ -83,6 +87,12 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .actions {
+    flex: none;
+    display: flex;
+    align-items: center;
+    margin-right: -10px;
+  }
   .icon-btn {
     flex: none;
     width: 44px;
@@ -91,7 +101,6 @@
     place-items: center;
     color: var(--t-secondary);
     border-radius: 50%;
-    margin: 0 -10px;
   }
   .icon-btn:active {
     background: var(--surface);

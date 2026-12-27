@@ -1,6 +1,7 @@
 <script lang="ts">
   // Fleet root, section 5.1.
   import Header from '../components/Header.svelte';
+  import FleetRootSwitch from '../components/FleetRootSwitch.svelte';
   import SummaryLine from '../components/SummaryLine.svelte';
   import SegmentedFilter from '../components/SegmentedFilter.svelte';
   import ProjectCard from '../components/ProjectCard.svelte';
@@ -9,7 +10,7 @@
   import ErrorBanner from '../components/ErrorBanner.svelte';
   import ActionSheet from '../components/ActionSheet.svelte';
   import Icon from '../components/Icon.svelte';
-  import { app } from '../lib/store.svelte';
+  import { app, type FleetRoot } from '../lib/store.svelte';
   import { apiFailureText, projtrack } from '../lib/api';
   import { isSettled, liveTaskStatus } from '../lib/live';
   import { DEFAULT_DORMANT_AFTER_HOURS, wentDormant } from '../lib/dormancy';
@@ -19,10 +20,12 @@
   let {
     onOpenProject,
     onOpenSessions,
+    onSelectRoot,
     selectedId,
   }: {
     onOpenProject: (id: number) => void;
     onOpenSessions?: () => void;
+    onSelectRoot?: (root: FleetRoot) => void;
     selectedId?: number;
   } = $props();
 
@@ -200,7 +203,7 @@
   });
 </script>
 
-<Header title="Orcha" onGear={() => (app.settingsOpen = true)}>
+<Header title="Projects" onGear={() => (app.settingsOpen = true)}>
   {#snippet subtitle()}
     <SummaryLine
       running={totals.running}
@@ -213,6 +216,10 @@
     />
   {/snippet}
 </Header>
+
+{#if onSelectRoot}
+  <FleetRootSwitch value="projects" onChange={onSelectRoot} />
+{/if}
 
 <div class="scroll">
   <!-- Straight to the panes the bridge is serving. The project list below can

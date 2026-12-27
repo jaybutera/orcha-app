@@ -111,6 +111,12 @@ export interface Workspace {
   machine: string;
 }
 
+export interface WorkspacesResponse {
+  /** Present on multi-machine hubs (`GET /workspaces?machine=<host>`). */
+  machine?: string;
+  workspaces: Workspace[];
+}
+
 export type CreatePaneKind = 'shell' | 'claude' | 'codex' | 'agy';
 
 export interface CreatedPane {
@@ -126,6 +132,21 @@ export interface Machine {
   reachable: boolean;
   /** What to call it. For `local` this is the hub's own name, wherever it runs. */
   label?: string | null;
+  /** Optional explicit capability advertisement from newer hubs. */
+  can_create_tabs?: boolean;
+  features?: string[];
+}
+
+export interface MachinesMeta {
+  capabilities?: {
+    multi_machine_tabs?: boolean;
+  };
+  features?: string[];
+  multi_machine_tabs?: boolean;
+}
+
+export interface MachinesResponse extends MachinesMeta {
+  machines: Machine[];
 }
 
 export interface PaneRead {

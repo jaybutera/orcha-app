@@ -3,9 +3,10 @@
 
 import { DEFAULTS, loadSettings, saveSettings, POLL_INTERVALS, type Settings } from './settings';
 import { paneIndex, type PaneIndex } from './live';
-import type { Machine, Pane } from './types';
+import type { Machine, MachinesMeta, Pane } from './types';
 
 export type Tab = 'fleet' | 'chat' | 'usage';
+export type FleetRoot = 'sessions' | 'projects';
 
 export type FleetRoute =
   | { screen: 'projects' }
@@ -31,8 +32,8 @@ class AppStore {
   settingsLoaded = $state(false);
 
   tab = $state<Tab>('fleet');
-  /** The Fleet stack. Index 0 is always the Projects root. */
-  stack = $state<FleetRoute[]>([{ screen: 'projects' }]);
+  /** The Fleet stack. Index 0 is the active Fleet root: Sessions by default, or Projects. */
+  stack = $state<FleetRoute[]>([{ screen: 'sessions' }]);
   settingsOpen = $state(false);
 
   /** Scroll offsets kept per tab so switching tabs restores position. */
@@ -49,6 +50,8 @@ class AppStore {
   panesKnown = $state(false);
   /** Machines the bridge can reach. Empty until /machines has answered. */
   machines = $state<Machine[]>([]);
+  /** Optional capability metadata returned alongside /machines. */
+  machinesMeta = $state<MachinesMeta | null>(null);
   /**
    * Why the pane bridge is not answering, while it is not.
    *
@@ -82,6 +85,10 @@ class AppStore {
 
   get route(): FleetRoute {
     return this.stack[this.stack.length - 1];
+  }
+
+  get fleetRoot(): FleetRoot {
+    return this.stack[0]?.screen === 'projects' ? 'projects' : 'sessions';
   }
 
   get offline(): boolean {
@@ -118,8 +125,9 @@ class AppStore {
     this.panesKnown = true;
   }
 
-  setMachines(machines: Machine[]) {
+  setMachines(machines: Machine[], meta: MachinesMeta | null = null) {
     this.machines = machines;
+    this.machinesMeta = meta;
   }
 
   async init() {
@@ -167,11 +175,18 @@ class AppStore {
     if (typeof location !== 'undefined') history.replaceState(history.state, '', tab === 'fleet' ? location.pathname + location.search : `#${tab}`);
   }
 
+  setFleetRoot(root: FleetRoot) {
+    if (this.stack.length === 1 && this.stack[0]?.screen === root) return;
+    this.transition(() => {
+      this.stack = [{ screen: root }];
+    });
+  }
+
   /** Open a session by its bridge pane id, from the Sessions list or a chat event. */
   openSession(paneId: string) {
-    // The Sessions list sits under it, so Back from a session deep-linked out
-    // of chat lands somewhere useful rather than at the project root.
-    this.stack = [{ screen: 'projects' }, { screen: 'sessions' }, { screen: 'session', paneId }];
+    // Sessions is the Fleet root, so Back from a session deep-linked out of
+    // chat lands straight on the Sessions list.
+    this.stack = [{ screen: 'sessions' }, { screen: 'session', paneId }];
     this.setTab('fleet');
   }
 
