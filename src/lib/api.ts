@@ -8,6 +8,7 @@ import type {
   CreatePaneKind,
   CreateProjectFromWorkspaceRequest,
   CreateProjectRequest,
+  FleetQueryOptions,
   FleetResponse,
   HistorySession,
   IgnoreWorkspaceRequest,
@@ -20,6 +21,7 @@ import type {
   ProjectStatus,
   RebindWorkspaceRequest,
   Summary,
+  SyncPaneResponse,
   TaskDetail,
   TaskStatus,
   UpdateProjectRoutingRequest,
@@ -193,17 +195,28 @@ async function request<T>(
  * it is what distinguishes a refusal from a misconfiguration; the body is what
  * says which one this is.
  */
+const MAX_ERROR_BODY_BYTES = 65_536;
+const MAX_ERROR_MESSAGE_CHARS = 400;
+
 async function failureDetails(
   res: Response
 ): Promise<{ message: string; code?: string; body?: Record<string, unknown> }> {
   const bare = `HTTP ${res.status}`;
   try {
-    const text = (await res.text()).slice(0, 600);
-    if (!text) return { message: bare };
-    const parsed = JSON.parse(text) as Record<string, unknown>;
+    // Parse the complete JSON response before truncating display text so large
+    // structured conflict payloads (409 occupant_changed with expected/actual)
+    // never lose their `code` or `reason`.
+    const raw = await res.text();
+    if (!raw || raw.length > MAX_ERROR_BODY_BYTES) return { message: bare };
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { message: bare };
+    }
     const said = parsed.error;
-    const code = typeof parsed.code === 'string' && parsed.code.trim() ? parsed.code.trim() : undefined;
-    const message = typeof said === 'string' && said.trim() ? `${bare}: ${said.trim()}` : bare;
+    const code =
+      typeof parsed.code === 'string' && parsed.code.trim() ? parsed.code.trim() : undefined;
+    const trimmed = typeof said === 'string' ? said.trim().slice(0, MAX_ERROR_MESSAGE_CHARS) : '';
+    const message = trimmed ? `${bare}: ${trimmed}` : bare;
     return { message, code, body: parsed };
   } catch {
     // A body that is not JSON says nothing a reader can act on: an HTML error
@@ -257,12 +270,27 @@ export function apiFailureLabel(err: unknown, hasToken: boolean): string {
 // configure instead of two.
 
 export const projtrack = {
-  fleet: (s: Settings, opts: { includeIgnored?: boolean } = {}) =>
-    request<FleetResponse>(
-      s.bridgeUrl,
-      opts.includeIgnored ? '/projtrack/fleet?include_ignored=1' : '/projtrack/fleet',
-      s
-    ),
+  fleet: (s: Settings, opts: FleetQueryOptions = {}) => {
+    const q = new URLSearchParams();
+    if (opts.status) q.set('status', opts.status);
+    if (opts.machine) q.set('machine', opts.machine);
+    if (opts.includeIgnored) q.set('include_ignored', '1');
+    if (opts.historyLimit !== undefined) q.set('history_limit', String(opts.historyLimit));
+    const qs = q.toString();
+    return request<FleetResponse>(s.bridgeUrl, qs ? `/projtrack/fleet?${qs}` : '/projtrack/fleet', s);
+  },
+
+  syncPane: (
+    s: Settings,
+    params: { machine: string; paneId: string; terminalId?: string }
+  ) => {
+    const q = new URLSearchParams({
+      machine: params.machine,
+      pane_id: params.paneId,
+    });
+    if (params.terminalId) q.set('terminal_id', params.terminalId);
+    return request<SyncPaneResponse>(s.bridgeUrl, `/projtrack/sync/pane?${q.toString()}`, s);
+  },
 
   linkWorkspace: (s: Settings, body: LinkWorkspaceRequest) =>
     request<unknown>(s.bridgeUrl, '/projtrack/workspaces/link', s, {

@@ -29,18 +29,37 @@
     PANE_LINES_MAX,
     projtrack,
   } from '../lib/api';
-  import { buildPanePreconditions, fleetMachineLabel, isPaneOffline } from '../lib/fleet';
+  import {
+    extractOccupantFromFleetPane,
+    extractOccupantFromPane,
+    extractOccupantFromRead,
+    extractOccupantFromSyncPane,
+    fleetMachineLabel,
+    isPaneOffline,
+    occupantChanged,
+    preconditionsForOccupant,
+    resolveConsistentOccupant,
+    type PaneOccupant,
+  } from '../lib/fleet';
   import { parsePane, type Block } from '../lib/pane-parse';
   import {
     isRefUnresolved,
     isRemote,
+    LOCAL,
     machineForPaneId,
     machineForRef,
     paneIdForRef,
   } from '../lib/pane-id';
   import { isSettled, liveTaskStatus, paneIsGone, shouldPollPane } from '../lib/live';
   import { clockTime, dayKey, dayLabel, relativeTime, statusSpec } from '../lib/format';
-  import type { AgentStatus, FleetPane, Pane, PaneRead, TaskDetail } from '../lib/types';
+  import type {
+    AgentStatus,
+    FleetPane,
+    Pane,
+    PaneRead,
+    SyncPaneRecord,
+    TaskDetail,
+  } from '../lib/types';
   import { onMount, tick } from 'svelte';
 
   /**
@@ -58,12 +77,15 @@
     taskId,
     paneId,
     paneMeta,
+    unlinked = false,
     onBack,
     onComposerFocus,
   }: {
     taskId?: number;
     paneId?: string;
     paneMeta?: FleetPane;
+    /** Explicit flag from Fleet/ProjectDetail for unlinked running tasks (Audit B2). */
+    unlinked?: boolean;
     onBack: () => void;
     onComposerFocus?: (focused: boolean) => void;
   } = $props();
@@ -75,6 +97,15 @@
   let task = $state<TaskDetail | null>(null);
   let loadingTask = $state(true);
   let taskError = $state<string | null>(null);
+
+  /**
+   * True when Fleet classifies this task as having no verified live pane (Audit B2).
+   * Unlinked tasks ALWAYS stay in read-only history mode so a recycled `session_ref`
+   * can never open or write into an unrelated live pane.
+   */
+  const taskIsUnlinked = $derived(
+    !sessionOnly && (Boolean(unlinked) || app.isTaskUnlinkedInFleet(taskId, task?.status))
+  );
 
   // Live mode state.
   let paneText = $state('');
@@ -102,12 +133,25 @@
   let forceLive = $state(false);
   let sessionAlive = $state(false);
   let menuOpen = $state(false);
-  /** Freshest occupant metadata observed from read/pane refreshes for guarded I/O. */
+  /** Freshest occupant metadata observed from read/pane/sync refreshes. */
   let lastReadMeta = $state<Partial<PaneRead> | null>(null);
   let freshPaneMeta = $state<Partial<Pane> | null>(null);
-  /** Set when the hub returns HTTP 409 occupant_changed on send/keys/text. */
+  let syncPaneMeta = $state<SyncPaneRecord | null>(null);
+  /**
+   * Single coherent occupant pinned to the conversation and composer draft (Audit B1).
+   * Once pinned, background polls NEVER silently retarget it; any change locks the
+   * composer until the user explicitly accepts a verified refresh.
+   */
+  let pinnedOccupant = $state<PaneOccupant | null>(null);
+  /** Incremented whenever a new occupant is accepted to clear any old draft (Audit B1). */
+  let draftEpoch = $state(0);
+  /** Set when occupant identity changed (live poll mismatch or HTTP 409). */
   let occupantConflict = $state<string | null>(null);
   let refreshingConflict = $state(false);
+  /** Set while verifying initial occupant identity on guarded hubs (Audit B4). */
+  let identityLoading = $state(false);
+  let identityError = $state<string | null>(null);
+  let destroyed = false;
 
   /** Locally echoed sends, shown at 60% until the pane read contains them or 5s
    *  pass, whichever comes first (section 5.3a). */
@@ -183,7 +227,9 @@
    * resolved yet, so naming it here would put "Can't reach local" on a laptop
    * session, and would do it in exactly the window where nothing is known.
    */
-  const fleetPane = $derived(paneMeta ?? app.fleetPaneFor(bridgePaneId));
+  /** Refreshed Fleet metadata ALWAYS takes priority over stale initial `paneMeta` (Audit B4). */
+  const refreshedFleetPane = $derived(app.fleetPaneFor(bridgePaneId));
+  const fleetPane = $derived(refreshedFleetPane ?? paneMeta);
   const fleetOffline = $derived(
     !!fleetPane && isPaneOffline(fleetPane, app.fleet?.machines ?? [], app.machines)
   );
@@ -237,39 +283,28 @@
   // row to consult and no history list to fall back to. It stays live even
   // once the agent goes idle or done, because reading what it said and
   // answering it is the whole reason the screen was opened.
+  // Unlinked running tasks NEVER open in live mode (Audit B2).
   const isLive = $derived(
-    sessionOnly
-      ? !paneReallyGone
-      : !!task && !!task.session_ref && (task.status === 'running' || forceLive) && !paneReallyGone
+    taskIsUnlinked
+      ? false
+      : sessionOnly
+        ? !paneReallyGone
+        : !!task && !!task.session_ref && (task.status === 'running' || forceLive) && !paneReallyGone
   );
 
-  /**
-   * Whether the pane poll should run.
-   *
-   * Deliberately not gated on `paneGone`: that flag is set by the 404 itself, so
-   * gating the timer on it made a single 404 permanent. The only code that
-   * clears `paneGone` is the read the gate had just switched off, so a pane that
-   * comes back, or a 404 that was only ever the unresolved-ref race, had no way
-   * to correct itself short of leaving the screen.
-   *
-   * `paneReallyGone` does gate it, and does not have that problem: it needs the
-   * pane list to agree, and the list keeps arriving from App's poll regardless
-   * of what this screen reads. Without it a ledger-running task whose pane is
-   * genuinely gone fired a read every pane interval, as low as one second, for
-   * as long as the screen stayed open, each one a `herdr pane read` exec on the
-   * bridge answering the same 404.
-   */
   const shouldPoll = $derived(
-    shouldPollPane({
-      hasSession: sessionOnly || (!!task && !!task.session_ref),
-      // No ledger to ask. The pane itself is the only authority here, and the
-      // poll is what keeps a working session's text arriving.
-      ledgerRunning: sessionOnly || task?.status === 'running',
-      forceLive,
-      refPending,
-      paneReallyGone,
-      machineListedDown: machineListedDown || fleetOffline || fleetMachineOffline,
-    })
+    taskIsUnlinked
+      ? false
+      : shouldPollPane({
+          hasSession: sessionOnly || (!!task && !!task.session_ref),
+          // No ledger to ask. The pane itself is the only authority here, and the
+          // poll is what keeps a working session's text arriving.
+          ledgerRunning: sessionOnly || task?.status === 'running',
+          forceLive,
+          refPending,
+          paneReallyGone,
+          machineListedDown: machineListedDown || fleetOffline || fleetMachineOffline,
+        })
   );
 
   /**
@@ -351,12 +386,12 @@
         : 'Reading pane…'
   );
 
-  async function readPane() {
+  async function readPane(): Promise<boolean> {
     const paneId = bridgePaneId;
-    if (!paneId) return;
+    if (!paneId || taskIsUnlinked) return false;
     // The machine list has not arrived, so `paneId` is not yet the id the
     // bridge knows. Asking anyway returns 404 for a live session.
-    if (refPending) return;
+    if (refPending) return false;
     try {
       const r = await bridge.read(app.settings, paneId, paneLines);
       // Re-render only when the text actually changed (section 5.3a).
@@ -375,6 +410,7 @@
         r.terminal_id ||
         r.provider ||
         r.agent_session_id ||
+        r.session_id ||
         typeof r.occupancy_seq === 'number'
       ) {
         lastReadMeta = r;
@@ -385,30 +421,23 @@
       paneFailures = 0;
       paneAnswered = true;
       app.noteSuccess();
+      return true;
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) {
         paneGone = true;
         paneError = null;
         machineUnreachable = false;
-        return;
+        return false;
       }
-      // 503 is the bridge saying it is fine and the machine is not: it answered
-      // the request in order to tell us so. Counting it as a bridge failure put
-      // "Can't reach the pane bridge" on screen and, through app.failures,
-      // tripped the OfflineStrip within two pane polls while projtrack and the
-      // bridge were both answering normally. The machine is what is down, and
-      // that is what the banner now says.
       if (e instanceof ApiError && e.status === 503) {
         machineUnreachable = true;
         paneError = null;
         paneFailures = 0;
         app.noteSuccess();
-        return;
+        return false;
       }
       machineUnreachable = false;
       paneFailures += 1;
-      // Three failures in a row raise the banner; the last transcript stays on
-      // screen either way, and is never cleared (section 9).
       if (paneFailures >= 3)
         paneError = apiFailureText(
           `the pane bridge at ${app.settings.bridgeUrl}`,
@@ -416,13 +445,14 @@
           !!app.settings.token
         );
       app.noteFailure();
+      return false;
     }
   }
 
   /** A finished task whose pane is still alive gets an "Open session" button. */
   async function checkSession() {
-    // Already in the live view; nothing to offer to open.
-    if (sessionOnly) return;
+    // Already in the live view, or explicitly unlinked: never offer a recycled ref.
+    if (sessionOnly || taskIsUnlinked) return;
     if (!task?.session_ref || task.status === 'running') return;
     // Same unresolved-ref race as readPane: a 404 here would report a live
     // session on another machine as dead.
@@ -463,7 +493,11 @@
 
   function scrollToBottom(smooth = false) {
     if (!scroller) return;
-    scroller.scrollTo({ top: scroller.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    if (typeof scroller.scrollTo === 'function') {
+      scroller.scrollTo({ top: scroller.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    } else {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
   }
 
   function onScroll() {
@@ -476,15 +510,143 @@
 
   const currentPane = $derived(bridgePaneId ? app.paneIndex.get(bridgePaneId) : undefined);
 
-  const preconditions = $derived(
-    buildPanePreconditions({
-      read: lastReadMeta,
-      livePane: freshPaneMeta ?? currentPane,
-      fleetPane,
-    })
+  /** True when the hub supports guarded pane I/O and sends MUST carry verified occupant guards. */
+  const guardedMode = $derived(
+    app.guardedIoActive || Boolean(paneMeta) || Boolean(pinnedOccupant)
   );
 
-  function handleSendError(err: unknown, revertText?: string) {
+  // Coherent occupant observations from each live source (never blended across different occupants).
+  const initialMetaOccupant = $derived(extractOccupantFromFleetPane(paneMeta));
+  const observedReadOccupant = $derived(extractOccupantFromRead(lastReadMeta));
+  const observedFreshPaneOccupant = $derived(extractOccupantFromPane(freshPaneMeta, 'pane'));
+  const observedSyncOccupant = $derived(extractOccupantFromSyncPane(syncPaneMeta));
+  const observedFleetOccupant = $derived(extractOccupantFromFleetPane(refreshedFleetPane));
+  const observedPolledPaneOccupant = $derived(extractOccupantFromPane(currentPane, 'live'));
+
+  function liveObservations(): PaneOccupant[] {
+    return [
+      observedReadOccupant,
+      observedFreshPaneOccupant,
+      observedSyncOccupant,
+      observedFleetOccupant,
+      observedPolledPaneOccupant,
+    ].filter((o): o is PaneOccupant => o !== null);
+  }
+
+  /**
+   * Pin one coherent occupant identity on entry and lock immediately if ANY live
+   * source later observes a different occupant (Audit B1 & B4).
+   */
+  $effect(() => {
+    if (taskIsUnlinked) return;
+    const obs = liveObservations();
+    const initial = initialMetaOccupant;
+
+    if (!pinnedOccupant) {
+      if (occupantConflict) return;
+      if (initial) {
+        // If live/refreshed sources already disagree with the pane card the user tapped,
+        // pin the expected occupant and lock immediately so no draft can target a newcomer.
+        for (const o of obs) {
+          const diff = occupantChanged(initial, o);
+          if (diff) {
+            pinnedOccupant = initial;
+            occupantConflict = diff;
+            return;
+          }
+        }
+      }
+      const resolved = resolveConsistentOccupant([...obs, initial]);
+      if (!resolved.ok) {
+        pinnedOccupant = initial ?? obs[0] ?? null;
+        occupantConflict = resolved.reason;
+        return;
+      }
+      if (resolved.occupant) {
+        pinnedOccupant = resolved.occupant;
+        identityError = null;
+      }
+      return;
+    }
+
+    // Already pinned: check every live observation against the pinned occupant.
+    for (const o of obs) {
+      const diff = occupantChanged(pinnedOccupant, o);
+      if (diff) {
+        if (!occupantConflict) occupantConflict = diff;
+        return;
+      }
+    }
+
+    // Only enrich missing occupancy_seq when every identity field matches the pinned occupant.
+    if (pinnedOccupant.occupancy_seq === undefined) {
+      const seqSource = obs.find((o) => o.occupancy_seq !== undefined);
+      if (seqSource?.occupancy_seq !== undefined) {
+        pinnedOccupant = { ...pinnedOccupant, occupancy_seq: seqSource.occupancy_seq };
+      }
+    }
+  });
+
+  function syncLookupTarget(paneIdValue: string): { machine: string; barePaneId: string } {
+    const slash = paneIdValue.indexOf('/');
+    if (slash > 0) {
+      return {
+        machine: paneIdValue.slice(0, slash),
+        barePaneId: paneIdValue.slice(slash + 1),
+      };
+    }
+    const localCanon =
+      app.fleet?.hub_machine ||
+      app.machines.find((m) => m.name === LOCAL)?.label ||
+      LOCAL;
+    return { machine: localCanon, barePaneId: paneIdValue };
+  }
+
+  /**
+   * Actively fetch live occupant identity for newly opened tabs & deep links
+   * before enabling guarded writes (Audit B4).
+   */
+  async function fetchPaneIdentity(paneIdValue: string): Promise<void> {
+    if (!paneIdValue || taskIsUnlinked || refPending || offlineLocked) return;
+    identityLoading = true;
+    identityError = null;
+    try {
+      let gotAny = false;
+      if (typeof bridge.pane === 'function') {
+        try {
+          const p = await bridge.pane(app.settings, paneIdValue);
+          if (destroyed) return;
+          freshPaneMeta = p;
+          if (extractOccupantFromPane(p, 'pane')) gotAny = true;
+        } catch {
+          /* continue to syncPane */
+        }
+      }
+      if (!app.fleetLegacyFallback && typeof projtrack.syncPane === 'function') {
+        try {
+          const { machine, barePaneId } = syncLookupTarget(paneIdValue);
+          const res = await projtrack.syncPane(app.settings, { machine, paneId: barePaneId });
+          if (destroyed) return;
+          if (res?.found && res.pane) {
+            syncPaneMeta = res.pane;
+            if (extractOccupantFromSyncPane(res.pane)) gotAny = true;
+          }
+        } catch {
+          /* optional on older hubs */
+        }
+      }
+      if (destroyed) return;
+      if (guardedMode && !pinnedOccupant && !gotAny && !liveObservations().length) {
+        identityError = 'Could not verify pane occupant identity — refresh before sending.';
+      }
+    } finally {
+      identityLoading = false;
+    }
+  }
+
+  const preconditions = $derived(preconditionsForOccupant(pinnedOccupant));
+
+  function handleSendError(err: unknown, revertText?: string): false {
     if (revertText !== undefined) {
       pending = pending.filter((p) => p.text !== revertText);
     }
@@ -492,78 +654,168 @@
       // Never retry into a changed occupant; pause composer and ask user to refresh.
       occupantConflict = occupantChangedReason(err);
       app.showToast('Pane occupant changed — refresh before sending', 'alert');
-      return;
+      return false;
     }
     app.showToast(err instanceof Error ? err.message : 'Send failed', 'alert');
+    return false;
   }
 
+  /**
+   * Synchronous pre-flight guard check right before any send/keys/text call (Audit B1 & B4).
+   * Prevents drafts from ever silently targeting a replacement occupant or firing unguarded
+   * before identity verification completes on guarded hubs.
+   */
+  function preflightGuardCheck(): boolean {
+    if (taskIsUnlinked || refPending || offlineLocked || occupantConflict) return false;
+    if (guardedMode && !pinnedOccupant) {
+      identityError = 'Pane occupant identity is not verified yet — refresh before sending.';
+      app.showToast('Verifying pane identity — nothing sent', 'alert');
+      return false;
+    }
+    if (pinnedOccupant) {
+      for (const o of liveObservations()) {
+        const diff = occupantChanged(pinnedOccupant, o);
+        if (diff) {
+          occupantConflict = diff;
+          app.showToast('Pane occupant changed — refresh before sending', 'alert');
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Require a successful, consistent live identity + transcript refresh before
+   * clearing a 409/mismatch conflict lock (Audit B3). Clears any stale draft
+   * composed for the previous occupant once the new occupant is confirmed (Audit B1).
+   */
   async function refreshAfterConflict() {
-    const paneId = bridgePaneId;
-    if (!paneId || refreshingConflict) return;
+    const paneIdValue = bridgePaneId;
+    if (!paneIdValue || refreshingConflict) return;
     refreshingConflict = true;
     try {
+      let liveCandidate: PaneOccupant | null = null;
+      let syncCandidate: PaneOccupant | null = null;
+      let fleetCandidate: PaneOccupant | null = null;
+      let readCandidate: PaneOccupant | null = null;
+
       if (typeof bridge.pane === 'function') {
         try {
-          freshPaneMeta = await bridge.pane(app.settings, paneId);
+          const p = await bridge.pane(app.settings, paneIdValue);
+          freshPaneMeta = p;
+          liveCandidate = extractOccupantFromPane(p, 'pane');
         } catch {
-          /* continue to readPane */
+          /* handled by strict verification below */
         }
       }
       if (typeof bridge.panes === 'function') {
         try {
           const all = await bridge.panes(app.settings);
           app.setPanes(all.panes ?? []);
+          if (!liveCandidate) {
+            const hit = (all.panes ?? []).find((x) => x.pane_id === paneIdValue);
+            liveCandidate = extractOccupantFromPane(hit, 'live');
+          }
         } catch {
-          /* non-fatal */
+          /* handled by strict verification below */
+        }
+      }
+      if (!app.fleetLegacyFallback && typeof projtrack.syncPane === 'function') {
+        try {
+          const { machine, barePaneId } = syncLookupTarget(paneIdValue);
+          const res = await projtrack.syncPane(app.settings, { machine, paneId: barePaneId });
+          if (res?.found && res.pane) {
+            syncPaneMeta = res.pane;
+            syncCandidate = extractOccupantFromSyncPane(res.pane);
+          }
+        } catch {
+          /* handled by strict verification below */
         }
       }
       if (!app.fleetLegacyFallback && typeof projtrack.fleet === 'function') {
         try {
           const refreshed = await projtrack.fleet(app.settings);
           app.setFleet(refreshed);
+          fleetCandidate = extractOccupantFromFleetPane(app.fleetPaneFor(paneIdValue));
         } catch {
-          /* non-fatal */
+          /* handled by strict verification below */
         }
       }
-      await readPane();
+
+      if (destroyed) return;
+      const prevRead = lastReadMeta;
+      lastReadMeta = null;
+      const readOk = await readPane();
+      if (destroyed) return;
+      readCandidate = readOk ? extractOccupantFromRead(lastReadMeta) : null;
+      if (!readOk && prevRead && !lastReadMeta) lastReadMeta = prevRead;
+
+      if (!readOk) {
+        occupantConflict =
+          'Could not read the pane to confirm its new occupant — composer remains locked.';
+        app.showToast('Refresh failed — composer remains locked', 'alert');
+        return;
+      }
+
+      const resolved = resolveConsistentOccupant([
+        liveCandidate,
+        readCandidate,
+        syncCandidate,
+        fleetCandidate,
+      ]);
+
+      if (!resolved.ok) {
+        occupantConflict = `Pane identity sources disagree (${resolved.reason}) — try refreshing again.`;
+        app.showToast('Pane identity not consistent yet — composer remains locked', 'alert');
+        return;
+      }
+
+      if (!resolved.occupant) {
+        occupantConflict =
+          'Could not verify the new pane occupant identity — composer remains locked.';
+        app.showToast('Could not confirm occupant — composer remains locked', 'alert');
+        return;
+      }
+
+      pinnedOccupant = resolved.occupant;
       occupantConflict = null;
+      identityError = null;
+      draftEpoch += 1;
       app.showToast('Pane refreshed');
     } finally {
       refreshingConflict = false;
     }
   }
 
-  async function sendText(text: string) {
-    const paneId = bridgePaneId;
-    if (!paneId) return;
-    // Same unresolved-ref window readPane waits out: `box:wC:p1` is not an
-    // id the bridge has, so the send would 404 and toast at Casper.
-    if (refPending || offlineLocked || occupantConflict) return;
+  async function sendText(text: string): Promise<boolean> {
+    const paneIdValue = bridgePaneId;
+    if (!paneIdValue) return false;
+    if (!preflightGuardCheck()) return false;
     pending = [...pending, { text, at: Date.now() }];
     try {
       if (preconditions) {
-        await bridge.send(app.settings, paneId, text, isShellPane, preconditions);
+        await bridge.send(app.settings, paneIdValue, text, isShellPane, preconditions);
       } else {
-        await bridge.send(app.settings, paneId, text, isShellPane);
+        await bridge.send(app.settings, paneIdValue, text, isShellPane);
       }
       app.showToast('Sent');
       await readPane();
+      return true;
     } catch (e) {
-      handleSendError(e, text);
+      return handleSendError(e, text);
     }
   }
 
   async function sendKey(key: string) {
-    const paneId = bridgePaneId;
-    if (!paneId) return;
-    // Same unresolved-ref window readPane waits out: `box:wC:p1` is not an
-    // id the bridge has, so the send would 404 and toast at Casper.
-    if (refPending || offlineLocked || occupantConflict) return;
+    const paneIdValue = bridgePaneId;
+    if (!paneIdValue) return;
+    if (!preflightGuardCheck()) return;
     try {
       if (preconditions) {
-        await bridge.keys(app.settings, paneId, [key], preconditions);
+        await bridge.keys(app.settings, paneIdValue, [key], preconditions);
       } else {
-        await bridge.keys(app.settings, paneId, [key]);
+        await bridge.keys(app.settings, paneIdValue, [key]);
       }
       app.showToast('Sent');
       setTimeout(() => void readPane(), 250);
@@ -573,16 +825,14 @@
   }
 
   async function sendDigit(digit: string) {
-    const paneId = bridgePaneId;
-    if (!paneId) return;
-    // Same unresolved-ref window readPane waits out: `box:wC:p1` is not an
-    // id the bridge has, so the send would 404 and toast at Casper.
-    if (refPending || offlineLocked || occupantConflict) return;
+    const paneIdValue = bridgePaneId;
+    if (!paneIdValue) return;
+    if (!preflightGuardCheck()) return;
     try {
       if (preconditions) {
-        await bridge.text(app.settings, paneId, digit, preconditions);
+        await bridge.text(app.settings, paneIdValue, digit, preconditions);
       } else {
-        await bridge.text(app.settings, paneId, digit);
+        await bridge.text(app.settings, paneIdValue, digit);
       }
       setTimeout(() => void readPane(), 250);
     } catch (e) {
@@ -618,11 +868,26 @@
   onMount(() => {
     // A session opened on its pane reads immediately (unless cached offline):
     // nothing has to be fetched first to learn which pane it is.
-    if (sessionOnly && !fleetOffline && !fleetMachineOffline) void readPane();
+    if (sessionOnly && !fleetOffline && !fleetMachineOffline) {
+      void readPane();
+      if (guardedMode && !pinnedOccupant && bridgePaneId) {
+        void fetchPaneIdentity(bridgePaneId);
+      }
+    }
     void loadTask().then(() => {
+      if (taskIsUnlinked) return;
       void checkSession();
-      if (!sessionOnly && task?.status === 'running' && task.session_ref && !fleetOffline && !fleetMachineOffline) {
+      if (
+        !sessionOnly &&
+        task?.status === 'running' &&
+        task.session_ref &&
+        !fleetOffline &&
+        !fleetMachineOffline
+      ) {
         void readPane();
+        if (guardedMode && !pinnedOccupant && bridgePaneId) {
+          void fetchPaneIdentity(bridgePaneId);
+        }
       }
     });
 
@@ -633,6 +898,7 @@
       if (app.visible && linkedTaskId !== undefined) void loadTask();
     }, 15_000);
     return () => {
+      destroyed = true;
       clearInterval(paneTimer);
       clearInterval(taskTimer);
     };
@@ -643,6 +909,18 @@
     const now = app.visible;
     if (now && !wasVisible && shouldPoll) void readPane();
     wasVisible = now;
+  });
+
+  // Offline-to-online recovery: when a sleeping machine reconnects while this
+  // pane is open, fetch fresh transcript + occupant identity automatically.
+  let wasOfflineLocked = false;
+  $effect(() => {
+    const now = offlineLocked;
+    if (wasOfflineLocked && !now && !taskIsUnlinked && bridgePaneId) {
+      void readPane();
+      if (guardedMode) void fetchPaneIdentity(bridgePaneId);
+    }
+    wasOfflineLocked = now;
   });
 
   // The first read of a remote session usually cannot happen on mount: the
@@ -694,8 +972,10 @@
    * the pane id is the last resort, and is at least unambiguous.
    */
   const isShellPane = $derived(
-    (freshPaneMeta?.provider ?? currentPane?.provider ?? fleetPane?.provider) === 'shell' ||
-      (freshPaneMeta?.has_agent ?? currentPane?.has_agent ?? fleetPane?.has_agent) === false
+    pinnedOccupant
+      ? pinnedOccupant.provider === 'shell' || pinnedOccupant.has_agent === false
+      : (freshPaneMeta?.provider ?? currentPane?.provider ?? fleetPane?.provider) === 'shell' ||
+          (freshPaneMeta?.has_agent ?? currentPane?.has_agent ?? fleetPane?.has_agent) === false
   );
 
   const screenTitle = $derived.by(() => {
@@ -710,17 +990,24 @@
     );
   });
 
+  /** On guarded hubs, never permit sending until a verified occupant identity is pinned (Audit B4). */
+  const identityUnverified = $derived(guardedMode && !pinnedOccupant);
+
   const composerDisabled = $derived(
-    paneReallyGone || refPending || offlineLocked || !!occupantConflict
+    paneReallyGone || refPending || offlineLocked || !!occupantConflict || identityUnverified
   );
   const composerPlaceholder = $derived(
     occupantConflict
       ? 'Pane occupant changed — refresh to send'
       : offlineLocked
         ? `${offlineHostName} is offline — reconnect to send`
-        : isShellPane
-          ? 'Run shell command…'
-          : 'Message this session…'
+        : identityUnverified
+          ? identityLoading
+            ? 'Verifying pane identity…'
+            : 'Pane identity unverified — refresh to send'
+          : isShellPane
+            ? 'Run shell command…'
+            : 'Message this session…'
   );
 </script>
 
@@ -885,6 +1172,21 @@
           {refreshingConflict ? 'Refreshing…' : 'Refresh pane'}
         </button>
       </div>
+    {:else if identityError && identityUnverified}
+      <div class="conflict-banner" role="alert" data-testid="identity-unverified-banner">
+        <div class="conflict-text">
+          <strong>Pane identity unverified</strong>
+          <span>{identityError}</span>
+        </div>
+        <button
+          type="button"
+          class="conflict-refresh"
+          disabled={identityLoading || refreshingConflict}
+          onclick={() => void refreshAfterConflict()}
+        >
+          {refreshingConflict || identityLoading ? 'Refreshing…' : 'Refresh pane'}
+        </button>
+      </div>
     {/if}
     {#if paneError}
       <ErrorBanner
@@ -898,6 +1200,7 @@
       <Composer
         placeholder={composerPlaceholder}
         disabled={composerDisabled}
+        {draftEpoch}
         onSend={sendText}
         onFocusChange={onComposerFocus}
       />
@@ -919,6 +1222,11 @@
 {:else}
   <!-- 5.3b history mode -->
   <div class="scroll">
+    {#if taskIsUnlinked}
+      <div data-testid="unlinked-task-banner">
+        <ErrorBanner text="No verified live pane for this task — opened in read-only history mode." />
+      </div>
+    {/if}
     {#if taskError}
       <ErrorBanner text={taskError} onRetry={loadTask} />
     {/if}
@@ -926,7 +1234,7 @@
     {#if loadingTask && !task}
       <p class="t-meta center">Loading…</p>
     {:else if task}
-      {#if sessionAlive && !forceLive}
+      {#if sessionAlive && !forceLive && !taskIsUnlinked}
         <button class="open-session" onclick={() => (forceLive = true)}>Open session</button>
       {/if}
 
@@ -952,9 +1260,11 @@
     {/if}
   </div>
 
-  <div class="foot">
-    <Composer placeholder="Add a note…" onSend={addNote} onFocusChange={onComposerFocus} />
-  </div>
+  {#if !taskIsUnlinked}
+    <div class="foot">
+      <Composer placeholder="Add a note…" onSend={addNote} onFocusChange={onComposerFocus} />
+    </div>
+  {/if}
 {/if}
 
 <ActionSheet

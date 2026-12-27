@@ -8,17 +8,22 @@ import {
   isFleetUnsupportedError,
   isOccupantChangedError,
   occupantChangedReason,
+  projtrack,
 } from '../src/lib/api';
 import {
   buildPanePreconditions,
+  extractOccupantFromPane,
   filterAndSortFleetProjects,
   fleetMachineLabel,
   groupProjectPanesByHost,
   isMachineOffline,
+  occupantChanged,
   offlineSinceLabel,
   projectLiveStats,
   projectRoutingBadge,
+  resolveConsistentOccupant,
 } from '../src/lib/fleet';
+import { app } from '../src/lib/store.svelte';
 import { DEFAULTS } from '../src/lib/settings';
 import type { FleetMachine, FleetPane, FleetProject } from '../src/lib/types';
 
@@ -356,6 +361,150 @@ describe('Phase 2B guarded pane I/O preconditions', () => {
       return (
         isOccupantChangedError(err) &&
         occupantChangedReason(err) === 'terminal_id changed (term_1 -> term_2)'
+      );
+    });
+  });
+
+  it('Audit B4: extracts session_id from HTTP runner pane listings and never blends two different occupants', () => {
+    const runnerPane = extractOccupantFromPane({
+      pane_id: 'desktop/w5:p1',
+      machine: 'desktop',
+      workspace_id: 'w5',
+      label: 'runner pane',
+      cwd: 'C:/orcha',
+      agent_status: 'working',
+      terminal_id: 'term_win_7',
+      provider: 'claude',
+      session_id: 'runner-sess-99',
+    });
+    expect(runnerPane).toEqual({
+      terminal_id: 'term_win_7',
+      provider: 'claude',
+      agent_session_id: 'runner-sess-99',
+      occupancy_seq: undefined,
+      has_agent: undefined,
+      source: 'pane',
+    });
+
+    // Must NOT leak agent_session_id or occupancy_seq from a stale occupant onto a new occupant.
+    const pre = buildPanePreconditions({
+      livePane: {
+        terminal_id: 'term_new_shell',
+        provider: 'shell',
+        has_agent: false,
+      },
+      fleetPane: {
+        terminal_id: 'term_old_claude',
+        provider: 'claude',
+        agent_session_id: 'stale-claude-sess',
+        occupancy_seq: 1,
+      },
+    });
+    expect(pre).toEqual({
+      expected_terminal_id: 'term_new_shell',
+      expected_provider: 'shell',
+    });
+
+    // resolveConsistentOccupant flags disagreement between two snapshots.
+    const check = resolveConsistentOccupant([
+      runnerPane,
+      {
+        terminal_id: 'term_other',
+        provider: 'claude',
+        agent_session_id: 'other-sess',
+        source: 'fleet',
+      },
+    ]);
+    expect(check.ok).toBe(false);
+    expect(occupantChanged(runnerPane!, { ...runnerPane!, agent_session_id: 'different' })).toContain(
+      'agent_session_id changed'
+    );
+  });
+
+  it('Audit B4: fleetPaneIndex never indexes remote panes by bare pane_id (no cross-host collisions)', () => {
+    app.setFleet({
+      generated_at: '2026-12-27T14:00:00Z',
+      hub_machine: 'mini',
+      passive: false,
+      totals: { working: 0, blocked: 0, queued: 0 },
+      machines: [
+        { machine: 'mini', config_name: 'local', is_hub: true, reachable: true },
+        { machine: 'desktop', config_name: 'desktop', reachable: true },
+      ],
+      projects: [
+        makeProject({
+          id: 9,
+          panes: [
+            makePane({
+              machine: 'desktop',
+              terminal_id: 'term_win',
+              pane_id: 'w2:p1',
+              bridge_pane_id: 'desktop/w2:p1',
+            }),
+          ],
+        }),
+      ],
+      unsorted_workspaces: [],
+    });
+
+    expect(app.fleetPaneFor('desktop/w2:p1')?.terminal_id).toBe('term_win');
+    // Bare local `w2:p1` must NOT collide with remote `desktop/w2:p1`!
+    expect(app.fleetPaneFor('w2:p1')).toBeUndefined();
+    app.fleet = null;
+  });
+
+  it('Audit Section 3: passes all GET /projtrack/fleet query params, GET /projtrack/sync/pane, and parses large (>600 byte) 409 JSON without truncation', async () => {
+    const urls: string[] = [];
+    const padding = 'x'.repeat(900);
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.includes('/send')) {
+        return new Response(
+          JSON.stringify({
+            error: 'occupant_changed',
+            detail_pad: padding,
+            code: 'occupant_changed',
+            reason: 'provider changed (claude -> codex)',
+            actual: { pane_id: 'w2:p1', terminal_id: 'term_2', occupancy_seq: 4 },
+          }),
+          { status: 409, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ found: true, pane: null, projects: [], machines: [], unsorted_workspaces: [], totals: { working: 0, blocked: 0, queued: 0 }, generated_at: '2026-12-27T14:00:00Z' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    const settings = { ...DEFAULTS, bridgeUrl: 'http://127.0.0.1:17988', token: 'tok' };
+    await projtrack.fleet(settings, {
+      status: 'active',
+      machine: 'mini',
+      includeIgnored: true,
+      historyLimit: 50,
+    });
+    expect(urls[0]).toBe(
+      'http://127.0.0.1:17988/projtrack/fleet?status=active&machine=mini&include_ignored=1&history_limit=50'
+    );
+
+    await projtrack.syncPane(settings, {
+      machine: 'desktop',
+      paneId: 'w5:p1',
+      terminalId: 'term_9',
+    });
+    expect(urls[1]).toBe(
+      'http://127.0.0.1:17988/projtrack/sync/pane?machine=desktop&pane_id=w5%3Ap1&terminal_id=term_9'
+    );
+
+    await expect(
+      bridge.send(settings, 'w2:p1', 'hi', false, { expected_terminal_id: 'term_1' })
+    ).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof ApiError &&
+        err.status === 409 &&
+        err.code === 'occupant_changed' &&
+        occupantChangedReason(err) === 'provider changed (claude -> codex)'
       );
     });
   });

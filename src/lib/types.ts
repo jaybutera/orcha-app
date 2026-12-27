@@ -104,6 +104,8 @@ export interface Pane {
   terminal_id?: string;
   occupancy_seq?: number;
   agent_session_id?: string | null;
+  /** HTTP runner pane listings use `session_id` for the same agent session identifier. */
+  session_id?: string | null;
   git_branch?: string | null;
   state?: FleetPaneState;
 }
@@ -165,6 +167,7 @@ export interface PaneRead {
   terminal_id?: string;
   provider?: string;
   agent_session_id?: string | null;
+  session_id?: string | null;
   occupancy_seq?: number;
 }
 
@@ -192,12 +195,14 @@ export type SnapshotStatus =
 export interface FleetMachine {
   machine: string;
   config_name?: string;
+  is_hub?: boolean;
   label?: string | null;
   reachable: boolean;
   herdr_available?: boolean;
   last_transport_ok_at?: string | null;
   last_complete_snapshot_at?: string | null;
   last_snapshot_status?: SnapshotStatus;
+  grace_until?: string | null;
   last_poll_err?: string;
   workspace_count?: number;
   pane_count?: number;
@@ -222,6 +227,7 @@ export interface FleetPane {
   has_agent: boolean;
   agent_status: AgentStatus;
   agent_session_id?: string | null;
+  session_id?: string | null;
   workspace_binding_id?: number | null;
   workspace_id: string;
   workspace_label: string;
@@ -308,6 +314,20 @@ export interface FleetRouting {
   aliases?: string[];
 }
 
+export interface FleetHostGroup {
+  machine: string;
+  reachable: boolean;
+  state: FleetPaneState;
+  workspaces: FleetWorkspace[];
+  panes: FleetPane[];
+  ai_panes: FleetPane[];
+  shell_panes: FleetPane[];
+}
+
+export interface FleetUnlinkedTask extends Task {
+  reason?: string;
+}
+
 export interface FleetProject {
   id: number;
   name: string;
@@ -324,10 +344,11 @@ export interface FleetProject {
   hosts?: string[];
   has_live_work?: boolean;
   workspaces?: FleetWorkspace[];
+  host_groups?: FleetHostGroup[];
   panes: FleetPane[];
   queued_jobs?: FleetQueuedJob[];
   queued_tasks?: Task[];
-  unlinked_running_tasks?: Task[];
+  unlinked_running_tasks?: FleetUnlinkedTask[];
   stale_queued_jobs?: FleetQueuedJob[];
   history?: {
     tasks?: Task[];
@@ -364,35 +385,48 @@ export interface FleetTotals {
   live_panes?: number;
   offline_panes?: number;
   unsorted_workspaces?: number;
+  ignored_workspaces?: number;
   projects?: number;
+  active_projects?: number;
+  live_projects?: number;
 }
 
 export interface FleetResponse {
   generated_at: string;
   sync_mode?: string;
+  hub_machine?: string;
+  passive?: boolean;
   dormant_after_hours?: number;
   totals: FleetTotals;
   machines: FleetMachine[];
   projects: FleetProject[];
   unsorted_workspaces: FleetWorkspace[];
   ignored_workspaces?: FleetWorkspace[];
-  unlinked_running_tasks?: Task[];
+  unlinked_running_tasks?: FleetUnlinkedTask[];
   stale_queued_jobs?: FleetQueuedJob[];
 }
 
-export interface LinkWorkspaceRequest {
-  binding_id?: number;
+export interface FleetQueryOptions {
+  status?: ProjectStatus | 'all';
   machine?: string;
-  workspace_id?: string;
+  includeIgnored?: boolean;
+  historyLimit?: number;
+}
+
+export type WorkspaceTarget =
+  | { binding_id: number; machine?: string; workspace_id?: string }
+  | { binding_id?: undefined; machine: string; workspace_id: string };
+
+export type LinkWorkspaceRequest = WorkspaceTarget & {
   project_id: number;
   add_alias?: boolean;
   client_op_id?: string;
-}
+};
 
-export interface CreateProjectFromWorkspaceRequest {
-  binding_id?: number;
-  machine?: string;
-  workspace_id?: string;
+/** `POST /workspaces/rebind` is strictly an alias of `POST /workspaces/link`. */
+export type RebindWorkspaceRequest = LinkWorkspaceRequest;
+
+export type CreateProjectFromWorkspaceRequest = WorkspaceTarget & {
   name?: string;
   description?: string;
   project_kind?: ProjectKind;
@@ -401,24 +435,12 @@ export interface CreateProjectFromWorkspaceRequest {
   routing_note?: string;
   add_alias?: boolean;
   client_op_id?: string;
-}
+};
 
-export interface IgnoreWorkspaceRequest {
-  binding_id?: number;
-  machine?: string;
-  workspace_id?: string;
+export type IgnoreWorkspaceRequest = WorkspaceTarget & {
   ignored: boolean;
   client_op_id?: string;
-}
-
-export interface RebindWorkspaceRequest {
-  machine: string;
-  workspace_id: string;
-  generation?: number;
-  binding_id?: number;
-  role: 'project' | 'unsorted' | 'ignored';
-  project_id?: number | null;
-}
+};
 
 export interface CreateProjectRequest {
   name: string;
@@ -430,6 +452,26 @@ export interface UpdateProjectRoutingRequest {
   preferred_machine?: string | null;
   personal_cwd?: string | null;
   routing_note?: string;
+  name_locked?: boolean;
+}
+
+export interface SyncPaneRecord {
+  machine: string;
+  terminal_id: string;
+  pane_id: string;
+  provider: string;
+  has_agent: boolean;
+  agent_status: AgentStatus;
+  agent_session_id?: string | null;
+  occupancy_seq: number;
+  state: FleetPaneState;
+  workspace_id: string;
+}
+
+export interface SyncPaneResponse {
+  found: boolean;
+  sync_mode?: string;
+  pane: SyncPaneRecord | null;
 }
 
 export interface HistorySession {

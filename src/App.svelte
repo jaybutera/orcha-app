@@ -43,8 +43,13 @@
     app.push({ screen: 'project', projectId: id });
   }
 
-  function openTask(task: Task) {
-    app.push({ screen: 'task', taskId: task.id, projectId: task.project_id });
+  function openTask(task: Task, opts?: { unlinked?: boolean }) {
+    app.push({
+      screen: 'task',
+      taskId: task.id,
+      projectId: task.project_id,
+      ...(opts?.unlinked ? { unlinked: true } : {}),
+    });
   }
 
   function openFleetPane(pane: FleetPane) {
@@ -236,6 +241,7 @@
             <TaskDetail
               taskId={route.taskId}
               paneMeta={route.paneMeta}
+              unlinked={route.unlinked}
               onBack={() => app.pop()}
               onComposerFocus={(f) => (composerFocused = f)}
             />
@@ -300,6 +306,7 @@
             <TaskDetail
               taskId={route.taskId}
               paneMeta={route.paneMeta}
+              unlinked={route.unlinked}
               onBack={() => app.pop()}
               onComposerFocus={(f) => (composerFocused = f)}
             />

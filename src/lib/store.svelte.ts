@@ -12,7 +12,14 @@ export type FleetRoute =
   | { screen: 'fleet' }
   | { screen: 'projects' }
   | { screen: 'project'; projectId: number }
-  | { screen: 'task'; taskId: number; projectId: number; paneId?: string; paneMeta?: FleetPane }
+  | {
+      screen: 'task';
+      taskId: number;
+      projectId: number;
+      paneId?: string;
+      paneMeta?: FleetPane;
+      unlinked?: boolean;
+    }
   /**
    * A session addressed by its pane, with no projtrack task in the way.
    *
@@ -109,13 +116,28 @@ class AppStore {
     return this.panes.some((p) => p.agent_status === 'blocked');
   }
 
-  /** Lookup map of Fleet panes keyed by bridge_pane_id and pane_id. */
+  /**
+   * Lookup map of Fleet panes keyed strictly by bridge_pane_id.
+   *
+   * Remote panes (`macbook/w2:p1`, `desktop/w2:p1`) are NEVER indexed under
+   * bare `pane_id` (`w2:p1`), preventing cross-host guard collisions (Audit B4).
+   */
   get fleetPaneIndex(): Map<string, FleetPane> {
     const map = new Map<string, FleetPane>();
     if (!this.fleet) return map;
+    const hubMachine = this.fleet.hub_machine;
     const add = (p: FleetPane) => {
-      if (p.bridge_pane_id) map.set(p.bridge_pane_id, p);
-      if (p.pane_id && !map.has(p.pane_id)) map.set(p.pane_id, p);
+      if (p.bridge_pane_id) {
+        map.set(p.bridge_pane_id, p);
+        return;
+      }
+      // Only fall back to bare pane_id when bridge_pane_id is absent AND the
+      // pane belongs to the hub's own local host.
+      const isHubLocal =
+        p.machine === 'local' || (!!hubMachine && p.machine === hubMachine);
+      if (isHubLocal && p.pane_id) {
+        map.set(p.pane_id, p);
+      }
     };
     for (const proj of this.fleet.projects ?? []) {
       for (const p of proj.panes ?? []) add(p);
@@ -132,6 +154,34 @@ class AppStore {
   fleetPaneFor(bridgePaneId: string | undefined): FleetPane | undefined {
     if (!bridgePaneId) return undefined;
     return this.fleetPaneIndex.get(bridgePaneId);
+  }
+
+  /**
+   * True when Fleet explicitly classifies `taskId` as an unlinked running task
+   * (`no_verified_live_pane`), OR when Fleet is active and has no verified live
+   * pane linked to that running task (Audit B2).
+   */
+  isTaskUnlinkedInFleet(taskId: number | undefined, taskStatus?: string): boolean {
+    if (taskId === undefined || !this.fleet || this.fleetLegacyFallback) return false;
+    if ((this.fleet.unlinked_running_tasks ?? []).some((t) => t.id === taskId)) return true;
+    for (const proj of this.fleet.projects ?? []) {
+      if ((proj.unlinked_running_tasks ?? []).some((t) => t.id === taskId)) return true;
+    }
+    if (taskStatus === 'running') {
+      // Check whether any pane in Fleet has a verified task association for this task.
+      for (const pane of this.fleetPaneIndex.values()) {
+        if (pane.task?.id === taskId) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /** True when the connected hub supports guarded pane I/O identity metadata. */
+  get guardedIoActive(): boolean {
+    if (this.fleet && !this.fleetLegacyFallback) return true;
+    if (this.machinesMeta?.features?.includes('guarded_pane_io')) return true;
+    return this.panes.some((p) => Boolean(p.terminal_id));
   }
 
   fleetProjectFor(projectId: number): FleetProject | undefined {

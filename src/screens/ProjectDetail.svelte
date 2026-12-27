@@ -49,7 +49,7 @@
   }: {
     projectId: number;
     onBack: () => void;
-    onOpenTask: (task: Task) => void;
+    onOpenTask: (task: Task, opts?: { unlinked?: boolean }) => void;
     onOpenPane?: (pane: FleetPane) => void;
     onOpenSession?: (paneId: string) => void;
   } = $props();
@@ -383,9 +383,16 @@
         {#if unlinkedRunning.length || staleQueuedJobs.length}
           <SectionLabel text={hasUnifiedTabs ? 'Needs review / Unlinked' : 'Needs review'} />
           {#each unlinkedRunning as t (t.id)}
+            {@const isFleetUnlinked =
+              Boolean(fleetProject?.unlinked_running_tasks?.some((u) => u.id === t.id)) ||
+              app.isTaskUnlinkedInFleet(t.id, t.status)}
             <div class="unlinked-wrap">
-              <TaskRow task={t} onOpen={() => onOpenTask(t)} />
-              {#if hasUnifiedTabs}
+              <TaskRow
+                task={t}
+                onOpen={() =>
+                  onOpenTask(t, isFleetUnlinked ? { unlinked: true } : undefined)}
+              />
+              {#if hasUnifiedTabs || isFleetUnlinked}
                 <div class="unlinked-actions">
                   <button
                     type="button"

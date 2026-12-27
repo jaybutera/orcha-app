@@ -204,11 +204,12 @@ describe('Phase 2B Unified Project Detail', () => {
     app.setFleet(fleet);
 
     const onOpenPane = vi.fn();
+    const onOpenTask = vi.fn();
     render(ProjectDetail, {
       props: {
         projectId: 3,
         onBack: vi.fn(),
-        onOpenTask: vi.fn(),
+        onOpenTask,
         onOpenPane,
       },
     });
@@ -241,8 +242,14 @@ describe('Phase 2B Unified Project Detail', () => {
     expect(within(jobCard).getByText('pwsh')).toBeTruthy();
     expect(within(jobCard).getByText('Windows')).toBeTruthy();
 
-    // Unlinked running task with quick resolve button.
-    expect(screen.getByText('Stale background runner task')).toBeTruthy();
+    // Unlinked running task passes `{ unlinked: true }` on tap (Audit B2) + quick resolve button.
+    const unlinkedBtn = screen.getByText('Stale background runner task');
+    expect(unlinkedBtn).toBeTruthy();
+    await fireEvent.click(unlinkedBtn);
+    expect(onOpenTask).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 277 }),
+      { unlinked: true }
+    );
     await fireEvent.click(screen.getByRole('button', { name: 'Mark done' }));
     await flush();
     expect(setTaskStatusMock).toHaveBeenCalledWith(app.settings, 277, 'done');

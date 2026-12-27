@@ -13,6 +13,7 @@ import type {
   Pane,
   PanePreconditions,
   PaneRead,
+  SyncPaneRecord,
 } from './types';
 
 export type FleetFilter = 'live' | 'active' | 'all' | 'unsorted';
@@ -548,46 +549,242 @@ export function projectRoutingBadge(
 }
 
 /**
- * Extract guarded-I/O preconditions from the freshest known occupant metadata.
+ * Coherent occupant identity for a single pane observation.
+ *
+ * Unlike field-by-field blending across multiple polls, every field on a
+ * `PaneOccupant` belongs to ONE verified occupant so a draft composed for
+ * terminal A can never silently inherit terminal B's guard fields (Audit B1/B4).
+ */
+export interface PaneOccupant {
+  terminal_id: string;
+  provider: string;
+  agent_session_id: string | null;
+  occupancy_seq?: number;
+  has_agent?: boolean;
+  source: 'read' | 'pane' | 'sync' | 'fleet' | 'live';
+}
+
+function normStr(value: string | null | undefined): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function normProvider(value: string | null | undefined, hasAgent?: boolean): string {
+  const p = normStr(value).toLowerCase();
+  if (p) return p;
+  if (hasAgent === false) return 'shell';
+  return '';
+}
+
+function normSessionId(
+  agentSessionId: string | null | undefined,
+  sessionId?: string | null | undefined
+): string | null {
+  const s = normStr(agentSessionId) || normStr(sessionId);
+  return s || null;
+}
+
+function normOccupancySeq(seq: number | null | undefined): number | undefined {
+  return typeof seq === 'number' && Number.isInteger(seq) && seq >= 1 ? seq : undefined;
+}
+
+export function extractOccupantFromRead(read?: Partial<PaneRead> | null): PaneOccupant | null {
+  if (!read) return null;
+  const terminal_id = normStr(read.terminal_id);
+  if (!terminal_id) return null;
+  return {
+    terminal_id,
+    provider: normProvider(read.provider),
+    agent_session_id: normSessionId(read.agent_session_id, read.session_id),
+    occupancy_seq: normOccupancySeq(read.occupancy_seq),
+    source: 'read',
+  };
+}
+
+export function extractOccupantFromPane(
+  pane?: Partial<Pane> | null,
+  source: 'pane' | 'live' = 'pane'
+): PaneOccupant | null {
+  if (!pane) return null;
+  const terminal_id = normStr(pane.terminal_id);
+  if (!terminal_id) return null;
+  return {
+    terminal_id,
+    provider: normProvider(pane.provider, pane.has_agent),
+    agent_session_id: normSessionId(pane.agent_session_id, pane.session_id),
+    occupancy_seq: normOccupancySeq(pane.occupancy_seq),
+    has_agent: pane.has_agent,
+    source,
+  };
+}
+
+export function extractOccupantFromSyncPane(
+  pane?: Partial<SyncPaneRecord> | null
+): PaneOccupant | null {
+  if (!pane) return null;
+  const terminal_id = normStr(pane.terminal_id);
+  if (!terminal_id) return null;
+  return {
+    terminal_id,
+    provider: normProvider(pane.provider, pane.has_agent),
+    agent_session_id: normSessionId(pane.agent_session_id),
+    occupancy_seq: normOccupancySeq(pane.occupancy_seq),
+    has_agent: pane.has_agent,
+    source: 'sync',
+  };
+}
+
+export function extractOccupantFromFleetPane(
+  pane?: Partial<FleetPane> | null
+): PaneOccupant | null {
+  if (!pane) return null;
+  const guard = pane.guard ?? null;
+  const terminal_id = normStr(guard?.expected_terminal_id) || normStr(pane.terminal_id);
+  if (!terminal_id) return null;
+  const provider =
+    normProvider(guard?.expected_provider) || normProvider(pane.provider, pane.has_agent);
+  const agent_session_id = normSessionId(
+    guard?.expected_agent_session_id ?? pane.agent_session_id,
+    pane.session_id
+  );
+  const occupancy_seq = normOccupancySeq(guard?.expected_occupancy_seq ?? pane.occupancy_seq);
+  return {
+    terminal_id,
+    provider,
+    agent_session_id,
+    occupancy_seq,
+    has_agent: pane.has_agent,
+    source: 'fleet',
+  };
+}
+
+/**
+ * Compare two occupant snapshots. Returns a human-readable mismatch reason when
+ * any identity field differs, or `null` when both describe the exact same occupant.
+ */
+export function occupantChanged(
+  expected: PaneOccupant,
+  observed: PaneOccupant
+): string | null {
+  if (expected.terminal_id !== observed.terminal_id) {
+    return `terminal_id changed (${expected.terminal_id} -> ${observed.terminal_id})`;
+  }
+  if (expected.provider && observed.provider && expected.provider !== observed.provider) {
+    return `provider changed (${expected.provider} -> ${observed.provider})`;
+  }
+  if (
+    (expected.agent_session_id || observed.agent_session_id) &&
+    expected.agent_session_id !== observed.agent_session_id
+  ) {
+    return `agent_session_id changed (${expected.agent_session_id ?? 'none'} -> ${observed.agent_session_id ?? 'none'})`;
+  }
+  if (
+    expected.occupancy_seq !== undefined &&
+    observed.occupancy_seq !== undefined &&
+    expected.occupancy_seq !== observed.occupancy_seq
+  ) {
+    return `occupancy_seq changed (${expected.occupancy_seq} -> ${observed.occupancy_seq})`;
+  }
+  return null;
+}
+
+/**
+ * Combine multiple snapshots ONLY when every present snapshot agrees on the same
+ * occupant. Returns `{ ok: true, occupant }` when consistent, or `{ ok: false, reason }`
+ * when two sources disagree (e.g. stale Fleet cache vs live `/panes/:id`).
+ */
+export function resolveConsistentOccupant(
+  candidates: readonly (PaneOccupant | null | undefined)[]
+): { ok: true; occupant: PaneOccupant | null } | { ok: false; reason: string } {
+  const present = candidates.filter((c): c is PaneOccupant => c != null);
+  if (present.length === 0) return { ok: true, occupant: null };
+
+  const primary = present[0];
+  let provider = primary.provider;
+  let agent_session_id = primary.agent_session_id;
+  let occupancy_seq = primary.occupancy_seq;
+  let has_agent = primary.has_agent;
+
+  for (let i = 1; i < present.length; i += 1) {
+    const other = present[i];
+    const diff = occupantChanged(
+      {
+        ...primary,
+        provider,
+        agent_session_id,
+        occupancy_seq,
+      },
+      other
+    );
+    if (diff) return { ok: false, reason: diff };
+    if (!provider && other.provider) provider = other.provider;
+    if (!agent_session_id && other.agent_session_id) agent_session_id = other.agent_session_id;
+    if (occupancy_seq === undefined && other.occupancy_seq !== undefined) {
+      occupancy_seq = other.occupancy_seq;
+    }
+    if (has_agent === undefined && other.has_agent !== undefined) has_agent = other.has_agent;
+  }
+
+  return {
+    ok: true,
+    occupant: {
+      terminal_id: primary.terminal_id,
+      provider,
+      agent_session_id,
+      occupancy_seq,
+      has_agent,
+      source: primary.source,
+    },
+  };
+}
+
+/** Convert one coherent `PaneOccupant` into guarded-I/O request preconditions. */
+export function preconditionsForOccupant(
+  occupant: PaneOccupant | null | undefined
+): PanePreconditions | undefined {
+  if (!occupant || !occupant.terminal_id) return undefined;
+  const pre: PanePreconditions = {
+    expected_terminal_id: occupant.terminal_id,
+  };
+  if (occupant.provider) pre.expected_provider = occupant.provider;
+  if (occupant.agent_session_id) pre.expected_agent_session_id = occupant.agent_session_id;
+  if (occupant.occupancy_seq !== undefined) pre.expected_occupancy_seq = occupant.occupancy_seq;
+  return pre;
+}
+
+/**
+ * Extract guarded-I/O preconditions from the freshest coherent occupant source
+ * without mixing identity fields across two different occupants (Audit B1/B4).
  * Returns `undefined` when no occupant metadata is known (e.g. legacy hubs).
  */
 export function buildPanePreconditions(sources: {
   read?: Partial<PaneRead> | null;
   livePane?: Partial<Pane> | null;
+  syncPane?: Partial<SyncPaneRecord> | null;
   fleetPane?: Partial<FleetPane> | null;
 }): PanePreconditions | undefined {
-  const guard = sources.fleetPane?.guard ?? null;
-  const terminal_id =
-    sources.read?.terminal_id ||
-    sources.livePane?.terminal_id ||
-    guard?.expected_terminal_id ||
-    sources.fleetPane?.terminal_id ||
-    undefined;
-  const provider =
-    sources.read?.provider ||
-    sources.livePane?.provider ||
-    guard?.expected_provider ||
-    sources.fleetPane?.provider ||
-    undefined;
-  const agent_session_id =
-    sources.read?.agent_session_id ||
-    sources.livePane?.agent_session_id ||
-    guard?.expected_agent_session_id ||
-    sources.fleetPane?.agent_session_id ||
-    undefined;
-  const occupancy_seq =
-    sources.read?.occupancy_seq ??
-    sources.livePane?.occupancy_seq ??
-    guard?.expected_occupancy_seq ??
-    sources.fleetPane?.occupancy_seq;
+  const ordered = [
+    extractOccupantFromRead(sources.read),
+    extractOccupantFromPane(sources.livePane, 'pane'),
+    extractOccupantFromSyncPane(sources.syncPane),
+    extractOccupantFromFleetPane(sources.fleetPane),
+  ].filter((o): o is PaneOccupant => o !== null);
 
-  const pre: PanePreconditions = {};
-  if (terminal_id) pre.expected_terminal_id = terminal_id;
-  if (provider) pre.expected_provider = provider;
-  if (agent_session_id) pre.expected_agent_session_id = agent_session_id;
-  if (typeof occupancy_seq === 'number' && Number.isFinite(occupancy_seq)) {
-    pre.expected_occupancy_seq = occupancy_seq;
+  if (ordered.length === 0) return undefined;
+
+  // Start from the highest-priority coherent occupant and only enrich missing
+  // optional fields (such as occupancy_seq) from other snapshots that strictly
+  // match the SAME occupant.
+  const primary = { ...ordered[0] };
+  for (let i = 1; i < ordered.length; i += 1) {
+    const other = ordered[i];
+    if (occupantChanged(primary, other) !== null) continue;
+    if (!primary.provider && other.provider) primary.provider = other.provider;
+    if (!primary.agent_session_id && other.agent_session_id) {
+      primary.agent_session_id = other.agent_session_id;
+    }
+    if (primary.occupancy_seq === undefined && other.occupancy_seq !== undefined) {
+      primary.occupancy_seq = other.occupancy_seq;
+    }
   }
-
-  return Object.keys(pre).length > 0 ? pre : undefined;
+  return preconditionsForOccupant(primary);
 }

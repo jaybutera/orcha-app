@@ -9,18 +9,31 @@
     disabled = false,
     /** On the laptop, plain Enter inserts a newline and Ctrl/Cmd+Enter sends. */
     multiline = false,
+    /** Incrementing this clears any draft composed for a previous occupant (Audit B1). */
+    draftEpoch = 0,
     onFocusChange,
   }: {
     placeholder: string;
-    onSend: (text: string) => Promise<void> | void;
+    onSend: (text: string) => Promise<boolean | void> | boolean | void;
     disabled?: boolean;
     multiline?: boolean;
+    draftEpoch?: number;
     onFocusChange?: (focused: boolean) => void;
   } = $props();
 
   let value = $state('');
   let sending = $state(false);
   let el: HTMLTextAreaElement | undefined = $state();
+  let lastDraftEpoch = 0;
+
+  $effect(() => {
+    const epoch = draftEpoch;
+    if (epoch !== lastDraftEpoch) {
+      lastDraftEpoch = epoch;
+      value = '';
+      queueMicrotask(grow);
+    }
+  });
 
   const canSend = $derived(value.trim().length > 0 && !disabled && !sending);
 
@@ -36,9 +49,11 @@
     const text = value.trim();
     sending = true;
     try {
-      await onSend(text);
-      value = '';
-      queueMicrotask(grow);
+      const ok = await onSend(text);
+      if (ok !== false) {
+        value = '';
+        queueMicrotask(grow);
+      }
     } finally {
       sending = false;
     }
