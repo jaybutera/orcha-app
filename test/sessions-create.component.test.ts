@@ -382,4 +382,139 @@ describe('Phase 0 + New Tab gated machine picker', () => {
     expect(sheet.queryByText('#0 Inbox')).toBeNull();
     expect(sheet.getByRole('button', { name: /Orcha/ })).toBeTruthy();
   });
+
+  it('invalidates a selected remote workspace when the machine list shrinks while the sheet is open', async () => {
+    // Regression for Astra blocker: desktop (`w2`) is selected, then a live
+    // `/machines` poll shrinks the list to `[local]`. Must invalidate selection
+    // and disable Create rather than omitting `machine` and opening on local `w2`.
+    app.setMachines([
+      { name: 'local', reachable: true, label: 'macbook' },
+      { name: 'desktop', reachable: true, label: 'desktop' },
+    ]);
+    workspacesMock.mockImplementation(async (_s: unknown, machine?: string) => {
+      if (machine === 'desktop') {
+        return { machine: 'desktop', workspaces: [ws('w2', 'orcha (Windows)', 'desktop')] };
+      }
+      return { machine: 'local', workspaces: [ws('w2', 'Kristen & Trading', 'local')] };
+    });
+
+    const { sheet } = await openNewTabSheet();
+    await fireEvent.click(sheet.getByRole('radio', { name: 'Windows' }));
+    await flush();
+    expect(sheet.getByRole('button', { name: /orcha \(Windows\)/ })).toBeTruthy();
+
+    // Live poll shrinks `/machines` to single host (`desktop` gone, picker disabled).
+    app.setMachines([{ name: 'local', reachable: true, label: 'macbook' }]);
+    await flush();
+
+    expect(sheet.queryByRole('button', { name: /orcha \(Windows\)/ })).toBeNull();
+    expect(sheet.getByRole('alert').textContent).toMatch(/Windows is no longer available/);
+    const createBtn = sheet.getByRole('button', {
+      name: 'Create & Open on Windows',
+    }) as HTMLButtonElement;
+    expect(createBtn.disabled).toBe(true);
+    await fireEvent.click(createBtn);
+    await flush();
+    expect(createPaneMock).not.toHaveBeenCalled();
+
+    // Explicit user recovery to MacBook reloads MacBook workspaces cleanly and
+    // still sends `machine: 'local'` since the hub confirmed `machine`.
+    createPaneMock.mockResolvedValue({
+      pane_id: 'w2:p8',
+      machine: 'local',
+      workspace_id: 'w2',
+      tab_id: 't8',
+      provider: 'agy',
+    } satisfies CreatedPane);
+    await fireEvent.click(sheet.getByRole('button', { name: 'Switch to MacBook' }));
+    await flush();
+    expect(sheet.getByRole('button', { name: /Kristen & Trading/ })).toBeTruthy();
+    await fireEvent.click(sheet.getByRole('button', { name: 'Create & Open on MacBook' }));
+    await flush();
+    expect(createPaneMock).toHaveBeenCalledWith(app.settings, {
+      workspace_id: 'w2',
+      machine: 'local',
+      label: undefined,
+      kind: 'agy',
+    });
+  });
+
+  it('invalidates a selected remote workspace when multi-machine capability is disabled while open', async () => {
+    app.setMachines(MULTI_MACHINES);
+    workspacesMock.mockImplementation(async (_s: unknown, machine?: string) => ({
+      machine: machine ?? 'local',
+      workspaces: [ws('w2', machine === 'desktop' ? 'orcha (Windows)' : 'Trading', machine ?? 'local')],
+    }));
+
+    const { sheet } = await openNewTabSheet();
+    await fireEvent.click(sheet.getByRole('radio', { name: 'Windows' }));
+    await flush();
+    expect(sheet.getByRole('button', { name: /orcha \(Windows\)/ })).toBeTruthy();
+
+    // Live `/machines` poll disables multi_machine_tabs while sheet is open.
+    app.setMachines(MULTI_MACHINES, { capabilities: { multi_machine_tabs: false } });
+    await flush();
+
+    expect(sheet.queryByRole('button', { name: /orcha \(Windows\)/ })).toBeNull();
+    expect(sheet.getByRole('alert').textContent).toMatch(/Multi-machine tab creation is no longer available/);
+    const createBtn = sheet.getByRole('button', {
+      name: 'Create & Open on Windows',
+    }) as HTMLButtonElement;
+    expect(createBtn.disabled).toBe(true);
+    expect(createPaneMock).not.toHaveBeenCalled();
+  });
+
+  it('invalidates a selected remote workspace when its host vanishes even if other hosts remain', async () => {
+    app.setMachines(MULTI_MACHINES);
+    workspacesMock.mockImplementation(async (_s: unknown, machine?: string) => ({
+      machine: machine ?? 'local',
+      workspaces: [ws('w2', `ws on ${machine ?? 'local'}`, machine ?? 'local')],
+    }));
+
+    const { sheet } = await openNewTabSheet();
+    await fireEvent.click(sheet.getByRole('radio', { name: 'Windows' }));
+    await flush();
+    expect(sheet.getByRole('button', { name: /ws on desktop/ })).toBeTruthy();
+
+    // `desktop` vanishes from `/machines`, leaving `local` and `mini`.
+    app.setMachines([
+      { name: 'local', reachable: true, label: 'macbook' },
+      { name: 'mini', reachable: true, label: 'mini' },
+    ]);
+    await flush();
+
+    expect(sheet.queryByRole('button', { name: /ws on desktop/ })).toBeNull();
+    expect(sheet.getByRole('alert').textContent).toMatch(/Windows is no longer available/);
+    expect(
+      (sheet.getByRole('button', { name: 'Create & Open on Windows' }) as HTMLButtonElement).disabled
+    ).toBe(true);
+
+    // User can still switch cleanly to Mac mini.
+    await fireEvent.click(sheet.getByRole('radio', { name: 'Mac mini' }));
+    await flush();
+    expect(sheet.getByRole('button', { name: /ws on mini/ })).toBeTruthy();
+  });
+
+  it('still allows opening a MacBook tab when multi_machine_tabs=false was already set before open', async () => {
+    app.setMachines(MULTI_MACHINES, { capabilities: { multi_machine_tabs: false } });
+    workspacesMock.mockResolvedValue({
+      machine: 'local',
+      workspaces: [ws('w2', 'Kristen & Trading', 'local')],
+    });
+    createPaneMock.mockResolvedValue({
+      pane_id: 'w2:p4',
+      machine: 'local',
+      workspace_id: 'w2',
+      tab_id: 't4',
+      provider: 'agy',
+    });
+
+    const { onOpenSession, sheet } = await openNewTabSheet();
+
+    expect(sheet.queryByRole('radiogroup', { name: 'Target computer' })).toBeNull();
+    expect(sheet.getByRole('button', { name: /Kristen & Trading/ })).toBeTruthy();
+    await fireEvent.click(sheet.getByRole('button', { name: 'Create & Open on MacBook' }));
+    await flush();
+    expect(onOpenSession).toHaveBeenCalledWith('w2:p4');
+  });
 });

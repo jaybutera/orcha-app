@@ -61,6 +61,10 @@
   let creating = $state(false);
   /** Monotonic token so slow out-of-order workspace replies are always discarded. */
   let workspaceLoadSeq = 0;
+  /** Capability snapshots tracked while the sheet is open to detect live downgrades. */
+  let prevMultiMachineEnabled = false;
+  let prevMachinesAdvertised = false;
+  let prevMultiMachineDisabled = false;
 
   const RANK: Record<string, number> = { blocked: 0, working: 1, done: 2, idle: 3, unknown: 4 };
 
@@ -224,16 +228,24 @@
   }
 
   const pickerMachines = $derived(orderedMachinesForPicker(app.machines));
+  const machinesAdvertised = $derived(advertisesMultiMachineTabs(app.machines, app.machinesMeta));
+  const multiMachineDisabled = $derived(isMultiMachineExplicitlyDisabled(app.machinesMeta));
   const multiMachineEnabled = $derived(
     pickerMachines.length > 1 &&
-      !isMultiMachineExplicitlyDisabled(app.machinesMeta) &&
-      (advertisesMultiMachineTabs(app.machines, app.machinesMeta) ||
-        workspacesConfirmedMultiMachine)
+      !multiMachineDisabled &&
+      (machinesAdvertised || workspacesConfirmedMultiMachine)
   );
   const selectedMachineInfo = $derived(
     pickerMachines.find((m) => m.name === selectedMachine)
   );
+  const selectedMachineMissing = $derived(
+    pickerMachines.length > 0 ? !selectedMachineInfo : selectedMachine !== LOCAL
+  );
   const selectedMachineOffline = $derived(selectedMachineInfo?.reachable === false);
+  const remoteTargetDisallowed = $derived(selectedMachine !== LOCAL && !multiMachineEnabled);
+  const canRetrySelectedMachine = $derived(
+    !selectedMachineOffline && !selectedMachineMissing && !remoteTargetDisallowed
+  );
   const selectedWorkspaceEntry = $derived(
     workspaces.find(
       (w) => w.workspace_id === selectedWorkspace && w.machine === selectedMachine
@@ -244,8 +256,61 @@
       !loadingWorkspaces &&
       !workspaceError &&
       !selectedMachineOffline &&
+      !selectedMachineMissing &&
+      !remoteTargetDisallowed &&
       !creating
   );
+
+  function invalidateSelection(reason: string, resetConfirmed = false) {
+    workspaceLoadSeq += 1;
+    loadingWorkspaces = false;
+    workspaces = [];
+    selectedWorkspace = '';
+    if (resetConfirmed) workspacesConfirmedMultiMachine = false;
+    workspaceError = reason;
+  }
+
+  // While the creation sheet is open, live `/machines` polls can shrink the
+  // machine list, take a host offline, or revoke multi-machine capability.
+  // Invalidate any cached workspace selection immediately so a Create tap can
+  // never omit `machine` or target a vanished host.
+  $effect(() => {
+    if (!createOpen) return;
+
+    const advertisedNow = machinesAdvertised;
+    const disabledNow = multiMachineDisabled;
+    const missingNow = selectedMachineMissing;
+    const offlineNow = selectedMachineOffline;
+    const enabledNow = multiMachineEnabled;
+
+    const capabilityDropped =
+      (!prevMultiMachineDisabled && disabledNow) ||
+      (prevMachinesAdvertised && !advertisedNow) ||
+      (prevMultiMachineEnabled && !enabledNow) ||
+      (selectedMachine !== LOCAL && disabledNow);
+
+    if (capabilityDropped) {
+      const reason = missingNow
+        ? `${machineLabel(selectedMachine)} is no longer available on this bridge.`
+        : selectedMachine !== LOCAL
+          ? `Multi-machine tab creation is no longer available on this bridge.`
+          : 'Computer availability changed — reload workspaces before creating a tab.';
+      invalidateSelection(reason, true);
+    } else if (missingNow) {
+      invalidateSelection(`${machineLabel(selectedMachine)} is no longer available on this bridge.`);
+    } else if (offlineNow) {
+      invalidateSelection(
+        `${machineLabel(selectedMachine)} is offline — pick another computer or wait for it to reconnect.`
+      );
+    }
+
+    prevMultiMachineDisabled = disabledNow;
+    prevMachinesAdvertised = advertisedNow;
+    prevMultiMachineEnabled =
+      pickerMachines.length > 1 &&
+      !disabledNow &&
+      (advertisedNow || (!capabilityDropped && workspacesConfirmedMultiMachine));
+  });
 
   function closeCreateSheet() {
     workspaceLoadSeq += 1;
@@ -260,6 +325,11 @@
     workspaceError = null;
 
     const info = app.machines.find((m) => m.name === machine);
+    if (app.machines.length > 0 && !info) {
+      loadingWorkspaces = false;
+      workspaceError = `${machineLabel(machine)} is no longer available on this bridge.`;
+      return;
+    }
     if (info && info.reachable === false) {
       loadingWorkspaces = false;
       workspaceError = `${machineLabel(machine)} is offline — pick another computer or wait for it to reconnect.`;
@@ -283,7 +353,31 @@
         return;
       }
 
-      if (checked.confirmedMultiMachine && !isMultiMachineExplicitlyDisabled(app.machinesMeta)) {
+      const disabledNow = isMultiMachineExplicitlyDisabled(app.machinesMeta);
+      const currentInfo = app.machines.find((m) => m.name === checked.machine);
+      const hostGone =
+        app.machines.length > 0 ? !currentInfo : checked.machine !== LOCAL;
+      if (hostGone) {
+        workspaces = [];
+        selectedWorkspace = '';
+        workspaceError = `${machineLabel(checked.machine)} is no longer available on this bridge.`;
+        return;
+      }
+      if (currentInfo?.reachable === false) {
+        workspaces = [];
+        selectedWorkspace = '';
+        workspaceError = `${machineLabel(checked.machine)} is offline — pick another computer or wait for it to reconnect.`;
+        return;
+      }
+      if (checked.machine !== LOCAL && (disabledNow || app.machines.length <= 1)) {
+        workspaces = [];
+        selectedWorkspace = '';
+        workspacesConfirmedMultiMachine = false;
+        workspaceError = 'Multi-machine tab creation is no longer available on this bridge.';
+        return;
+      }
+
+      if (checked.confirmedMultiMachine && !disabledNow) {
         workspacesConfirmedMultiMachine = true;
       }
       selectedMachine = checked.machine;
@@ -334,8 +428,13 @@
     newLabel = '';
     workspacesConfirmedMultiMachine = false;
     const advertised = advertisesMultiMachineTabs(app.machines, app.machinesMeta);
+    const disabled = isMultiMachineExplicitlyDisabled(app.machinesMeta);
     const initialMachine = defaultCreateMachine(app.machines, advertised);
     selectedMachine = initialMachine;
+    prevMultiMachineDisabled = disabled;
+    prevMachinesAdvertised = advertised;
+    prevMultiMachineEnabled =
+      orderedMachinesForPicker(app.machines).length > 1 && !disabled && advertised;
     await loadWorkspacesFor(initialMachine, advertised);
   }
 
@@ -345,10 +444,25 @@
     void loadWorkspacesFor(machine, true);
   }
 
+  function switchToLocalFallback() {
+    selectedMachine = LOCAL;
+    void loadWorkspacesFor(LOCAL, multiMachineEnabled);
+  }
+
   async function createNewSession() {
     const chosen = selectedWorkspaceEntry;
     if (!chosen || !canCreate) return;
     const targetMachine = chosen.machine;
+    const sendMachine =
+      !isMultiMachineExplicitlyDisabled(app.machinesMeta) &&
+      (multiMachineEnabled || workspacesConfirmedMultiMachine);
+    if (targetMachine !== LOCAL && !sendMachine) {
+      invalidateSelection(
+        `Cannot open a tab on ${machineLabel(targetMachine)} without multi-machine bridge support.`,
+        true
+      );
+      return;
+    }
     creating = true;
     try {
       const payload: {
@@ -361,7 +475,7 @@
         label: newLabel.trim() || undefined,
         kind: newKind,
       };
-      if (multiMachineEnabled) {
+      if (sendMachine) {
         payload.machine = targetMachine;
       }
       const created = await bridge.createPane(app.settings, payload);
@@ -624,8 +738,12 @@
       {:else}
         <div class="host-locked">
           <span class="t-body host-locked-name">{machineLabel(selectedMachine)}</span>
-          {#if pickerMachines.length > 1}
-            <span class="t-meta">Hub only opens new tabs on {machineLabel(selectedMachine)}</span>
+          {#if selectedMachine !== LOCAL}
+            <button type="button" class="retry-link" onclick={switchToLocalFallback}>
+              Switch to {machineLabel(LOCAL)}
+            </button>
+          {:else if pickerMachines.length > 1}
+            <span class="t-meta">Hub only opens new tabs on {machineLabel(LOCAL)}</span>
           {/if}
         </div>
       {/if}
@@ -665,7 +783,7 @@
       {:else if workspaceError}
         <div class="ws-err" role="alert">
           <p class="t-meta err-text">{workspaceError}</p>
-          {#if !selectedMachineOffline}
+          {#if canRetrySelectedMachine}
             <button
               type="button"
               class="retry-link"
