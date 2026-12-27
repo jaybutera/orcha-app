@@ -6,14 +6,23 @@ import type {
   ChatState,
   CreatedPane,
   CreatePaneKind,
+  CreateProjectFromWorkspaceRequest,
+  CreateProjectRequest,
+  FleetResponse,
+  HistorySession,
+  IgnoreWorkspaceRequest,
+  LinkWorkspaceRequest,
   MachinesResponse,
   Pane,
+  PanePreconditions,
   PaneRead,
   ProjectDetail,
   ProjectStatus,
+  RebindWorkspaceRequest,
   Summary,
   TaskDetail,
   TaskStatus,
+  UpdateProjectRoutingRequest,
   WorkspacesResponse,
 } from './types';
 import type { Settings } from './settings';
@@ -21,11 +30,66 @@ import type { Settings } from './settings';
 /** Thrown for any non-2xx or transport failure; `status` is 0 when the request never landed. */
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status = 0) {
+  code?: string;
+  body?: Record<string, unknown>;
+  constructor(
+    message: string,
+    status = 0,
+    code?: string,
+    body?: Record<string, unknown>
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.code = code;
+    this.body = body;
   }
+}
+
+/** True when a hub rejects a guarded pane send because the pane changed occupant (HTTP 409). */
+export function isOccupantChangedError(err: unknown): boolean {
+  if (!(err instanceof ApiError) || err.status !== 409) return false;
+  return err.code === 'occupant_changed' || /occupant/i.test(err.message);
+}
+
+/** Human-readable detail for a 409 occupant_changed rejection, preferring `body.reason`. */
+export function occupantChangedReason(err: unknown): string {
+  if (err instanceof ApiError) {
+    const reason = err.body?.reason;
+    if (typeof reason === 'string' && reason.trim()) return reason.trim();
+    if (err.message) return err.message;
+  }
+  return 'This pane changed occupant — your message was not sent.';
+}
+
+/**
+ * True ONLY when a hub does not implement GET /projtrack/fleet (404/501).
+ * 5xx outages and network errors MUST NOT silently downgrade the app to legacy mode.
+ */
+export function isFleetUnsupportedError(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 404 || err.status === 501);
+}
+
+function compactPreconditions(pre?: PanePreconditions): Record<string, unknown> {
+  if (!pre) return {};
+  const out: Record<string, unknown> = {};
+  if (pre.expected_terminal_id?.trim()) {
+    out.expected_terminal_id = pre.expected_terminal_id.trim();
+  }
+  if (pre.expected_provider?.trim()) {
+    out.expected_provider = pre.expected_provider.trim().toLowerCase();
+  }
+  if (pre.expected_agent_session_id?.trim()) {
+    out.expected_agent_session_id = pre.expected_agent_session_id.trim();
+  }
+  if (
+    typeof pre.expected_occupancy_seq === 'number' &&
+    Number.isInteger(pre.expected_occupancy_seq) &&
+    pre.expected_occupancy_seq >= 1
+  ) {
+    out.expected_occupancy_seq = pre.expected_occupancy_seq;
+  }
+  return out;
 }
 
 const TIMEOUT_MS = 12_000;
@@ -106,7 +170,10 @@ async function request<T>(
   } finally {
     done();
   }
-  if (!res.ok) throw new ApiError(await failureMessage(res), res.status);
+  if (!res.ok) {
+    const failed = await failureDetails(res);
+    throw new ApiError(failed.message, res.status, failed.code, failed.body);
+  }
   if (res.status === 204) return undefined as T;
   const text = await res.text();
   if (!text) return undefined as T;
@@ -126,17 +193,22 @@ async function request<T>(
  * it is what distinguishes a refusal from a misconfiguration; the body is what
  * says which one this is.
  */
-async function failureMessage(res: Response): Promise<string> {
+async function failureDetails(
+  res: Response
+): Promise<{ message: string; code?: string; body?: Record<string, unknown> }> {
   const bare = `HTTP ${res.status}`;
   try {
-    const text = (await res.text()).slice(0, 400);
-    if (!text) return bare;
-    const said = (JSON.parse(text) as { error?: unknown }).error;
-    return typeof said === 'string' && said.trim() ? `${bare}: ${said.trim()}` : bare;
+    const text = (await res.text()).slice(0, 600);
+    if (!text) return { message: bare };
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    const said = parsed.error;
+    const code = typeof parsed.code === 'string' && parsed.code.trim() ? parsed.code.trim() : undefined;
+    const message = typeof said === 'string' && said.trim() ? `${bare}: ${said.trim()}` : bare;
+    return { message, code, body: parsed };
   } catch {
     // A body that is not JSON says nothing a reader can act on: an HTML error
     // page from something in the middle is noise, not a diagnosis.
-    return bare;
+    return { message: bare };
   }
 }
 
@@ -185,6 +257,56 @@ export function apiFailureLabel(err: unknown, hasToken: boolean): string {
 // configure instead of two.
 
 export const projtrack = {
+  fleet: (s: Settings, opts: { includeIgnored?: boolean } = {}) =>
+    request<FleetResponse>(
+      s.bridgeUrl,
+      opts.includeIgnored ? '/projtrack/fleet?include_ignored=1' : '/projtrack/fleet',
+      s
+    ),
+
+  linkWorkspace: (s: Settings, body: LinkWorkspaceRequest) =>
+    request<unknown>(s.bridgeUrl, '/projtrack/workspaces/link', s, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  createProjectFromWorkspace: (s: Settings, body: CreateProjectFromWorkspaceRequest) =>
+    request<{ project: ProjectDetail }>(s.bridgeUrl, '/projtrack/workspaces/create-project', s, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  ignoreWorkspace: (s: Settings, body: IgnoreWorkspaceRequest) =>
+    request<unknown>(s.bridgeUrl, '/projtrack/workspaces/ignore', s, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  rebindWorkspace: (s: Settings, body: RebindWorkspaceRequest) =>
+    request<unknown>(s.bridgeUrl, '/projtrack/workspaces/rebind', s, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  createProject: (s: Settings, body: CreateProjectRequest) =>
+    request<ProjectDetail>(s.bridgeUrl, '/projtrack/projects', s, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateProjectRouting: (s: Settings, projectId: number, body: UpdateProjectRoutingRequest) =>
+    request<unknown>(s.bridgeUrl, `/projtrack/projects/${projectId}/routing`, s, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  historySessions: (s: Settings, projectId: number) =>
+    request<{ sessions: HistorySession[] }>(
+      s.bridgeUrl,
+      `/projtrack/history/sessions?project_id=${projectId}`,
+      s
+    ),
+
   summary: (s: Settings) =>
     request<Summary>(s.bridgeUrl, '/projtrack/summary?status=all', s),
 
@@ -266,22 +388,32 @@ export const bridge = {
     ),
 
   /** `shell` runs it as a command, and only where no agent is in the pane. */
-  send: (s: Settings, paneId: string, text: string, shell = false) =>
+  send: (
+    s: Settings,
+    paneId: string,
+    text: string,
+    shell = false,
+    pre?: PanePreconditions
+  ) =>
     request<void>(s.bridgeUrl, `/panes/${encodeURIComponent(paneId)}/send`, s, {
       method: 'POST',
-      body: JSON.stringify(shell ? { text, shell } : { text }),
+      body: JSON.stringify({
+        text,
+        ...(shell ? { shell } : {}),
+        ...compactPreconditions(pre),
+      }),
     }),
 
-  keys: (s: Settings, paneId: string, keys: string[]) =>
+  keys: (s: Settings, paneId: string, keys: string[], pre?: PanePreconditions) =>
     request<void>(s.bridgeUrl, `/panes/${encodeURIComponent(paneId)}/keys`, s, {
       method: 'POST',
-      body: JSON.stringify({ keys }),
+      body: JSON.stringify({ keys, ...compactPreconditions(pre) }),
     }),
 
-  text: (s: Settings, paneId: string, text: string) =>
+  text: (s: Settings, paneId: string, text: string, pre?: PanePreconditions) =>
     request<void>(s.bridgeUrl, `/panes/${encodeURIComponent(paneId)}/text`, s, {
       method: 'POST',
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, ...compactPreconditions(pre) }),
     }),
 
   workspaces: (s: Settings, machine?: string) =>

@@ -19,7 +19,17 @@
   import TimeDivider from '../components/TimeDivider.svelte';
   import ActionSheet from '../components/ActionSheet.svelte';
   import { app } from '../lib/store.svelte';
-  import { ApiError, apiFailureText, bridge, PANE_LINES, PANE_LINES_MAX, projtrack } from '../lib/api';
+  import {
+    ApiError,
+    apiFailureText,
+    bridge,
+    isOccupantChangedError,
+    occupantChangedReason,
+    PANE_LINES,
+    PANE_LINES_MAX,
+    projtrack,
+  } from '../lib/api';
+  import { buildPanePreconditions, fleetMachineLabel, isPaneOffline } from '../lib/fleet';
   import { parsePane, type Block } from '../lib/pane-parse';
   import {
     isRefUnresolved,
@@ -30,7 +40,7 @@
   } from '../lib/pane-id';
   import { isSettled, liveTaskStatus, paneIsGone, shouldPollPane } from '../lib/live';
   import { clockTime, dayKey, dayLabel, relativeTime, statusSpec } from '../lib/format';
-  import type { AgentStatus, TaskDetail } from '../lib/types';
+  import type { AgentStatus, FleetPane, Pane, PaneRead, TaskDetail } from '../lib/types';
   import { onMount, tick } from 'svelte';
 
   /**
@@ -47,17 +57,20 @@
   let {
     taskId,
     paneId,
+    paneMeta,
     onBack,
     onComposerFocus,
   }: {
     taskId?: number;
     paneId?: string;
+    paneMeta?: FleetPane;
     onBack: () => void;
     onComposerFocus?: (focused: boolean) => void;
   } = $props();
 
   /** True when this screen was opened on a pane rather than on a task. */
   const sessionOnly = $derived(paneId !== undefined);
+  const linkedTaskId = $derived(taskId ?? paneMeta?.task?.id);
 
   let task = $state<TaskDetail | null>(null);
   let loadingTask = $state(true);
@@ -84,11 +97,17 @@
    * answered can say what the agent has or has not printed.
    */
   let paneAnswered = $state(false);
-  let view = $state<'messages' | 'terminal'>('messages');
+  let view = $state<'messages' | 'terminal' | 'events'>('messages');
   /** Set when a finished task's session is still alive and the user opened it. */
   let forceLive = $state(false);
   let sessionAlive = $state(false);
   let menuOpen = $state(false);
+  /** Freshest occupant metadata observed from read/pane refreshes for guarded I/O. */
+  let lastReadMeta = $state<Partial<PaneRead> | null>(null);
+  let freshPaneMeta = $state<Partial<Pane> | null>(null);
+  /** Set when the hub returns HTTP 409 occupant_changed on send/keys/text. */
+  let occupantConflict = $state<string | null>(null);
+  let refreshingConflict = $state(false);
 
   /** Locally echoed sends, shown at 60% until the pane read contains them or 5s
    *  pass, whichever comes first (section 5.3a). */
@@ -164,10 +183,23 @@
    * resolved yet, so naming it here would put "Can't reach local" on a laptop
    * session, and would do it in exactly the window where nothing is known.
    */
+  const fleetPane = $derived(paneMeta ?? app.fleetPaneFor(bridgePaneId));
+  const fleetOffline = $derived(
+    !!fleetPane && isPaneOffline(fleetPane, app.fleet?.machines ?? [], app.machines)
+  );
+  const fleetMachineOffline = $derived(app.isFleetMachineOffline(sessionMachine));
   const machineListedDown = $derived(
     isRemote(sessionMachine) && app.machines.some((m) => m.name === sessionMachine && !m.reachable)
   );
   const machineDown = $derived(isRemote(sessionMachine) && (machineUnreachable || machineListedDown));
+  const offlineLocked = $derived(fleetOffline || fleetMachineOffline || machineDown);
+  const offlineHostName = $derived(
+    fleetMachineLabel(
+      fleetPane?.machine || sessionMachine,
+      app.fleet?.machines ?? [],
+      app.machines
+    )
+  );
 
   /** The ledger crossed with the pane list, for the header and the banner. */
   const live = $derived(task ? liveTaskStatus(task, app.paneIndex, app.panesKnown, app.machineNames) : 'queued');
@@ -236,7 +268,7 @@
       forceLive,
       refPending,
       paneReallyGone,
-      machineListedDown,
+      machineListedDown: machineListedDown || fleetOffline || fleetMachineOffline,
     })
   );
 
@@ -283,14 +315,14 @@
   );
 
   async function loadTask() {
-    // Opened on a pane: there is no task to load, and asking projtrack for one
-    // would raise a banner about a backend this screen does not need.
-    if (taskId === undefined) {
+    // Opened on a pane with no linked task: there is no task to load, and asking
+    // projtrack for one would raise a banner about a backend this screen does not need.
+    if (linkedTaskId === undefined) {
       loadingTask = false;
       return;
     }
     try {
-      task = await projtrack.task(app.settings, taskId);
+      task = await projtrack.task(app.settings, linkedTaskId);
       taskError = null;
       app.noteSuccess();
     } catch (e) {
@@ -339,6 +371,14 @@
         if (atBottom) scrollToBottom(!first);
       }
       paneStatus = r.agent_status;
+      if (
+        r.terminal_id ||
+        r.provider ||
+        r.agent_session_id ||
+        typeof r.occupancy_seq === 'number'
+      ) {
+        lastReadMeta = r;
+      }
       paneGone = false;
       paneError = null;
       machineUnreachable = false;
@@ -434,20 +474,82 @@
     showJump = gap > 80;
   }
 
+  const currentPane = $derived(bridgePaneId ? app.paneIndex.get(bridgePaneId) : undefined);
+
+  const preconditions = $derived(
+    buildPanePreconditions({
+      read: lastReadMeta,
+      livePane: freshPaneMeta ?? currentPane,
+      fleetPane,
+    })
+  );
+
+  function handleSendError(err: unknown, revertText?: string) {
+    if (revertText !== undefined) {
+      pending = pending.filter((p) => p.text !== revertText);
+    }
+    if (isOccupantChangedError(err)) {
+      // Never retry into a changed occupant; pause composer and ask user to refresh.
+      occupantConflict = occupantChangedReason(err);
+      app.showToast('Pane occupant changed — refresh before sending', 'alert');
+      return;
+    }
+    app.showToast(err instanceof Error ? err.message : 'Send failed', 'alert');
+  }
+
+  async function refreshAfterConflict() {
+    const paneId = bridgePaneId;
+    if (!paneId || refreshingConflict) return;
+    refreshingConflict = true;
+    try {
+      if (typeof bridge.pane === 'function') {
+        try {
+          freshPaneMeta = await bridge.pane(app.settings, paneId);
+        } catch {
+          /* continue to readPane */
+        }
+      }
+      if (typeof bridge.panes === 'function') {
+        try {
+          const all = await bridge.panes(app.settings);
+          app.setPanes(all.panes ?? []);
+        } catch {
+          /* non-fatal */
+        }
+      }
+      if (!app.fleetLegacyFallback && typeof projtrack.fleet === 'function') {
+        try {
+          const refreshed = await projtrack.fleet(app.settings);
+          app.setFleet(refreshed);
+        } catch {
+          /* non-fatal */
+        }
+      }
+      await readPane();
+      occupantConflict = null;
+      app.showToast('Pane refreshed');
+    } finally {
+      refreshingConflict = false;
+    }
+  }
+
   async function sendText(text: string) {
     const paneId = bridgePaneId;
     if (!paneId) return;
     // Same unresolved-ref window readPane waits out: `box:wC:p1` is not an
     // id the bridge has, so the send would 404 and toast at Casper.
-    if (refPending) return;
+    if (refPending || offlineLocked || occupantConflict) return;
     pending = [...pending, { text, at: Date.now() }];
     try {
-      await bridge.send(app.settings, paneId, text, isShellPane);
+      if (preconditions) {
+        await bridge.send(app.settings, paneId, text, isShellPane, preconditions);
+      } else {
+        await bridge.send(app.settings, paneId, text, isShellPane);
+      }
       app.showToast('Sent');
       await readPane();
     } catch (e) {
-      pending = pending.filter((p) => p.text !== text);
-      app.showToast(e instanceof Error ? e.message : 'Send failed', 'alert');
+      handleSendError(e, text);
     }
   }
 
@@ -456,13 +558,17 @@
     if (!paneId) return;
     // Same unresolved-ref window readPane waits out: `box:wC:p1` is not an
     // id the bridge has, so the send would 404 and toast at Casper.
-    if (refPending) return;
+    if (refPending || offlineLocked || occupantConflict) return;
     try {
-      await bridge.keys(app.settings, paneId, [key]);
+      if (preconditions) {
+        await bridge.keys(app.settings, paneId, [key], preconditions);
+      } else {
+        await bridge.keys(app.settings, paneId, [key]);
+      }
       app.showToast('Sent');
       setTimeout(() => void readPane(), 250);
     } catch (e) {
-      app.showToast(e instanceof Error ? e.message : 'Send failed', 'alert');
+      handleSendError(e);
     }
   }
 
@@ -471,22 +577,26 @@
     if (!paneId) return;
     // Same unresolved-ref window readPane waits out: `box:wC:p1` is not an
     // id the bridge has, so the send would 404 and toast at Casper.
-    if (refPending) return;
+    if (refPending || offlineLocked || occupantConflict) return;
     try {
-      await bridge.text(app.settings, paneId, digit);
+      if (preconditions) {
+        await bridge.text(app.settings, paneId, digit, preconditions);
+      } else {
+        await bridge.text(app.settings, paneId, digit);
+      }
       setTimeout(() => void readPane(), 250);
     } catch (e) {
-      app.showToast(e instanceof Error ? e.message : 'Send failed', 'alert');
+      handleSendError(e);
     }
   }
 
   // Both of these write to a projtrack row. Neither is reachable without one:
-  // the note composer belongs to history mode and the menu is only offered when
-  // a task loaded, so the guard is the type's, not a case to handle.
+  // the note composer belongs to history/events mode and the menu is only offered
+  // when a task loaded, so the guard is the type's, not a case to handle.
   async function addNote(note: string) {
-    if (taskId === undefined) return;
+    if (linkedTaskId === undefined) return;
     try {
-      await projtrack.addNote(app.settings, taskId, note);
+      await projtrack.addNote(app.settings, linkedTaskId, note);
       app.showToast('Note added');
       await loadTask();
     } catch (e) {
@@ -495,9 +605,9 @@
   }
 
   async function abandon() {
-    if (taskId === undefined) return;
+    if (linkedTaskId === undefined) return;
     try {
-      await projtrack.setTaskStatus(app.settings, taskId, 'abandoned');
+      await projtrack.setTaskStatus(app.settings, linkedTaskId, 'abandoned');
       app.showToast('Marked abandoned');
       await loadTask();
     } catch (e) {
@@ -506,19 +616,21 @@
   }
 
   onMount(() => {
-    // A session opened on its pane reads immediately: nothing has to be
-    // fetched first to learn which pane it is.
-    if (sessionOnly) void readPane();
+    // A session opened on its pane reads immediately (unless cached offline):
+    // nothing has to be fetched first to learn which pane it is.
+    if (sessionOnly && !fleetOffline && !fleetMachineOffline) void readPane();
     void loadTask().then(() => {
       void checkSession();
-      if (task?.status === 'running' && task.session_ref) void readPane();
+      if (!sessionOnly && task?.status === 'running' && task.session_ref && !fleetOffline && !fleetMachineOffline) {
+        void readPane();
+      }
     });
 
     const paneTimer = setInterval(() => {
       if (app.visible && shouldPoll) void readPane();
     }, app.intervals.pane);
     const taskTimer = setInterval(() => {
-      if (app.visible && !sessionOnly) void loadTask();
+      if (app.visible && linkedTaskId !== undefined) void loadTask();
     }, 15_000);
     return () => {
       clearInterval(paneTimer);
@@ -581,13 +693,35 @@
    * the agent's own name where it set one and the workspace label otherwise;
    * the pane id is the last resort, and is at least unambiguous.
    */
-  const currentPane = $derived(bridgePaneId ? app.paneIndex.get(bridgePaneId) : undefined);
-  const isShellPane = $derived(currentPane?.provider === 'shell' || currentPane?.has_agent === false);
+  const isShellPane = $derived(
+    (freshPaneMeta?.provider ?? currentPane?.provider ?? fleetPane?.provider) === 'shell' ||
+      (freshPaneMeta?.has_agent ?? currentPane?.has_agent ?? fleetPane?.has_agent) === false
+  );
 
   const screenTitle = $derived.by(() => {
     if (!sessionOnly) return task?.title ?? '';
-    return currentPane?.label || paneLabel || bridgePaneId;
+    return (
+      fleetPane?.tab_label ||
+      fleetPane?.task?.title ||
+      currentPane?.label ||
+      paneLabel ||
+      fleetPane?.workspace_label ||
+      bridgePaneId
+    );
   });
+
+  const composerDisabled = $derived(
+    paneReallyGone || refPending || offlineLocked || !!occupantConflict
+  );
+  const composerPlaceholder = $derived(
+    occupantConflict
+      ? 'Pane occupant changed — refresh to send'
+      : offlineLocked
+        ? `${offlineHostName} is offline — reconnect to send`
+        : isShellPane
+          ? 'Run shell command…'
+          : 'Message this session…'
+  );
 </script>
 
 <Header title={screenTitle} onBack={onBack} compact onMore={task ? () => (menuOpen = true) : undefined}>
@@ -626,100 +760,154 @@
       onRetry={() => void readPane()}
     />
   </div>
+{:else if fleetOffline || fleetMachineOffline}
+  <div class="pad" data-testid="offline-pane-banner">
+    <ErrorBanner text="{offlineHostName} is offline — reconnect to send." />
+  </div>
 {:else if paneReallyGone}
   <div class="pad"><ErrorBanner text="Pane gone" /></div>
 {:else if staleNote}
   <div class="pad"><p class="t-meta stale">{staleNote}</p></div>
 {/if}
 
+{#if fleetPane?.task?.placement_mismatch}
+  <div class="pad">
+    <p class="t-meta stale" data-testid="placement-mismatch-note">
+      Pane moved — linked task belongs to another project.
+    </p>
+  </div>
+{/if}
+
 {#if isLive}
   <div class="pad toggle">
     <SegmentedFilter
-      options={[
-        { value: 'messages', label: 'Messages' },
-        { value: 'terminal', label: 'Terminal' },
-      ]}
+      options={task
+        ? [
+            { value: 'messages', label: 'Messages' },
+            { value: 'terminal', label: 'Terminal' },
+            { value: 'events', label: 'Events' },
+          ]
+        : [
+            { value: 'messages', label: 'Messages' },
+            { value: 'terminal', label: 'Terminal' },
+          ]}
       value={view}
-      onChange={(v) => (view = v)}
+      onChange={(v) => (view = v as 'messages' | 'terminal' | 'events')}
     />
   </div>
 
   <div class="scroll" bind:this={scroller} onscroll={onScroll}>
-    <!-- Both views read the same text, so the scrollback control sits above
-         the switch rather than inside the messages branch. -->
-    {#if paneText}
-      {#if paneLines < PANE_LINES_MAX}
-        <button class="earlier t-meta" onclick={() => void expandScrollback()} disabled={expanding}>
-          {expanding ? 'Loading earlier…' : '↑ Earlier'}
-        </button>
-      {:else}
-        <p class="earlier-end t-meta">Start of available scrollback</p>
+    {#if view === 'events' && task}
+      {#if task.result_summary?.trim()}
+        <SectionLabel text="Result" />
+        <div class="result t-body selectable">{task.result_summary}</div>
       {/if}
-    {/if}
-    {#if !paneText && !paneAnswered}
-      <!-- Nothing has been read yet, whether because the first read is still in
-           flight or because it failed. Either way the honest line is that the
-           pane is being read; what the agent has printed is not yet known, and
-           the error banner below says so once the failures add up. -->
-      <p class="t-meta center">{waitingLabel}</p>
-    {:else if !paneText}
-      <!-- A read came back, and the screen was empty. Rendering the block loop
-           here drew literally nothing: a blank scroller under a header saying
-           "Working", with no way to tell a silent agent from a broken view.
-           Gated on a read having answered, not merely having run, so a failed
-           read never states a fact about the agent. -->
-      <EmptyState text="This session has not printed anything yet" />
-    {:else if view === 'terminal'}
-      <TerminalView text={paneText} />
+      {#if events.length}
+        <SectionLabel text="History" />
+        {#each events as ev, i (ev.id)}
+          {#if i === 0 || dayKey(ev.created_at) !== dayKey(events[i - 1].created_at)}
+            <TimeDivider label={dayLabel(ev.created_at)} />
+          {/if}
+          <div class="event">
+            <span class="mono time">{clockTime(ev.created_at)}</span>
+            <span class="t-body note selectable">{ev.note}</span>
+          </div>
+        {/each}
+      {:else if !task.result_summary?.trim()}
+        <EmptyState text="Nothing recorded for this task yet" />
+      {/if}
     {:else}
-      {#each blocks as b, i (i)}
-        {#if b.kind === 'message'}
-          <MessageBlock text={b.text} />
-        {:else if b.kind === 'tool'}
-          <ToolLine head={b.head} result={b.result} />
-        {:else if b.kind === 'user'}
-          <UserBlock text={b.text} />
-        {:else if b.kind === 'dialog'}
-          <DialogCard lines={b.lines} />
-        {:else if b.kind === 'spinner'}
-          <SpinnerLine word={b.word} elapsed={b.elapsed} />
-        {:else if b.kind === 'raw'}
-          <!-- No glyph on this screen was recognised. Showing it verbatim beats
-               an empty Messages tab, which is what an unknown TUI used to get. -->
-          <TerminalView text={b.text} />
+      <!-- Both views read the same text, so the scrollback control sits above
+           the switch rather than inside the messages branch. -->
+      {#if paneText}
+        {#if paneLines < PANE_LINES_MAX}
+          <button class="earlier t-meta" onclick={() => void expandScrollback()} disabled={expanding}>
+            {expanding ? 'Loading earlier…' : '↑ Earlier'}
+          </button>
+        {:else}
+          <p class="earlier-end t-meta">Start of available scrollback</p>
         {/if}
-      {/each}
-      {#each visiblePending as p (p.at)}
-        <UserBlock text={p.text} pending />
-      {/each}
+      {/if}
+      {#if !paneText && !paneAnswered}
+        {#if fleetOffline || fleetMachineOffline}
+          <EmptyState text="{offlineHostName} is offline. Live output will appear once it reconnects." />
+        {:else}
+          <p class="t-meta center">{waitingLabel}</p>
+        {/if}
+      {:else if !paneText}
+        <EmptyState text="This session has not printed anything yet" />
+      {:else if view === 'terminal'}
+        <TerminalView text={paneText} />
+      {:else}
+        {#each blocks as b, i (i)}
+          {#if b.kind === 'message'}
+            <MessageBlock text={b.text} />
+          {:else if b.kind === 'tool'}
+            <ToolLine head={b.head} result={b.result} />
+          {:else if b.kind === 'user'}
+            <UserBlock text={b.text} />
+          {:else if b.kind === 'dialog'}
+            <DialogCard lines={b.lines} />
+          {:else if b.kind === 'spinner'}
+            <SpinnerLine word={b.word} elapsed={b.elapsed} />
+          {:else if b.kind === 'raw'}
+            <TerminalView text={b.text} />
+          {/if}
+        {/each}
+        {#each visiblePending as p (p.at)}
+          <UserBlock text={p.text} pending />
+        {/each}
+      {/if}
     {/if}
   </div>
 
-  {#if showJump}
+  {#if showJump && view !== 'events'}
     <button class="jump" onclick={() => { scrollToBottom(true); showJump = false; atBottom = true; }}>
       ⌄ latest
     </button>
   {/if}
 
   <div class="foot">
+    {#if occupantConflict}
+      <div class="conflict-banner" role="alert" data-testid="occupant-conflict-banner">
+        <div class="conflict-text">
+          <strong>Pane occupant changed</strong>
+          <span>
+            {occupantConflict} Nothing was sent to avoid typing into the wrong agent.
+          </span>
+        </div>
+        <button
+          type="button"
+          class="conflict-refresh"
+          disabled={refreshingConflict}
+          onclick={() => void refreshAfterConflict()}
+        >
+          {refreshingConflict ? 'Refreshing…' : 'Refresh pane'}
+        </button>
+      </div>
+    {/if}
     {#if paneError}
       <ErrorBanner
         text={paneError}
         onRetry={() => void readPane()}
       />
     {/if}
-    <Composer
-      placeholder={isShellPane ? 'Run shell command…' : 'Message this session…'}
-      disabled={paneReallyGone || refPending}
-      onSend={sendText}
-      onFocusChange={onComposerFocus}
-    />
-    <QuickKeys
-      onKey={sendKey}
-      onText={sendDigit}
-      disabled={paneReallyGone || refPending}
-      alertDigits={paneStatus === 'blocked'}
-    />
+    {#if view === 'events' && task}
+      <Composer placeholder="Add a note…" onSend={addNote} onFocusChange={onComposerFocus} />
+    {:else}
+      <Composer
+        placeholder={composerPlaceholder}
+        disabled={composerDisabled}
+        onSend={sendText}
+        onFocusChange={onComposerFocus}
+      />
+      <QuickKeys
+        onKey={sendKey}
+        onText={sendDigit}
+        disabled={composerDisabled}
+        alertDigits={paneStatus === 'blocked' && !offlineLocked}
+      />
+    {/if}
   </div>
 {:else if sessionOnly}
   <!-- Opened on a pane the bridge no longer has. There is no ledger row behind
@@ -802,6 +990,39 @@
     padding: 4px var(--pad-screen) calc(8px + env(safe-area-inset-bottom));
     border-top: 1px solid var(--hairline);
     background: var(--bg);
+  }
+  .conflict-banner {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: color-mix(in srgb, var(--c-alert) 14%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--c-alert) 45%, transparent);
+    color: var(--c-alert);
+    border-radius: var(--r-button);
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    font-size: 13px;
+    line-height: 18px;
+  }
+  .conflict-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .conflict-refresh {
+    flex: none;
+    min-height: 34px;
+    padding: 0 10px;
+    border-radius: var(--r-button);
+    background: var(--c-alert);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .conflict-refresh:disabled {
+    opacity: 0.55;
   }
   .center {
     text-align: center;

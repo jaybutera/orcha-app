@@ -100,6 +100,12 @@ export interface Pane {
    */
   provider?: string;
   has_agent?: boolean;
+  /** Durable occupant identity for guarded pane I/O (Phase 2A/2B). */
+  terminal_id?: string;
+  occupancy_seq?: number;
+  agent_session_id?: string | null;
+  git_branch?: string | null;
+  state?: FleetPaneState;
 }
 
 export interface Workspace {
@@ -155,6 +161,290 @@ export interface PaneRead {
   agent_status: AgentStatus;
   read_at: string;
   text: string;
+  /** Optional fresh occupant identity returned by guarded-I/O hubs. */
+  terminal_id?: string;
+  provider?: string;
+  agent_session_id?: string | null;
+  occupancy_seq?: number;
+}
+
+/** Optional guarded-I/O preconditions carried on /send, /keys, and /text. */
+export interface PanePreconditions {
+  expected_terminal_id?: string;
+  expected_provider?: string;
+  expected_agent_session_id?: string | null;
+  expected_occupancy_seq?: number;
+}
+
+// ---------- Unified Fleet (Phase 2A / 2B: GET /projtrack/fleet) ----------
+
+export type ProjectKind = 'repo' | 'personal' | 'unclassified';
+export type WorkspaceRole = 'project' | 'unsorted' | 'inbox' | 'ignored';
+export type FleetPaneState = 'live' | 'offline';
+export type SnapshotStatus =
+  | 'never'
+  | 'complete'
+  | 'partial'
+  | 'legacy'
+  | 'unreachable'
+  | 'herdr_down';
+
+export interface FleetMachine {
+  machine: string;
+  config_name?: string;
+  label?: string | null;
+  reachable: boolean;
+  herdr_available?: boolean;
+  last_transport_ok_at?: string | null;
+  last_complete_snapshot_at?: string | null;
+  last_snapshot_status?: SnapshotStatus;
+  last_poll_err?: string;
+  workspace_count?: number;
+  pane_count?: number;
+  updated_at?: string | null;
+}
+
+export interface FleetPaneTask {
+  id: number;
+  title: string;
+  status: TaskStatus;
+  owns_project_id: number;
+  placement_mismatch?: boolean;
+}
+
+export interface FleetPane {
+  machine: string;
+  terminal_id: string;
+  pane_id: string;
+  bridge_pane_id: string;
+  occupancy_seq: number;
+  provider: string;
+  has_agent: boolean;
+  agent_status: AgentStatus;
+  agent_session_id?: string | null;
+  workspace_binding_id?: number | null;
+  workspace_id: string;
+  workspace_label: string;
+  tab_id?: string | null;
+  tab_label?: string | null;
+  cwd: string;
+  git_probe_state?: string;
+  git_remote_norm?: string | null;
+  repo_slug?: string | null;
+  git_branch?: string | null;
+  is_worktree?: boolean;
+  focused?: boolean;
+  state: FleetPaneState;
+  dispatch_provenance?: 'dispatched' | 'manual';
+  last_active_at?: string | null;
+  last_seen_at?: string | null;
+  kind?: 'ai' | 'shell';
+  guard?: PanePreconditions | null;
+  task?: FleetPaneTask | null;
+}
+
+export interface FleetWorkspaceSuggestion {
+  project_id?: number | null;
+  project_name?: string | null;
+  reason?: string;
+}
+
+export interface FleetWorkspace {
+  binding_id?: number;
+  id?: number;
+  machine: string;
+  workspace_id: string;
+  generation: number;
+  project_id?: number | null;
+  role: WorkspaceRole;
+  binding_source?: string;
+  label: string;
+  tab_count: number;
+  pane_count: number;
+  agent_status?: AgentStatus;
+  state: FleetPaneState;
+  reachable?: boolean;
+  suggestion?: FleetWorkspaceSuggestion | null;
+  suggested_project_id?: number | null;
+  suggested_project_name?: string | null;
+  suggestion_reason?: string;
+  last_seen_at?: string | null;
+  panes: FleetPane[];
+}
+
+export interface FleetQueuedJob {
+  id: number;
+  request_id?: string;
+  project_id: number;
+  title: string;
+  status: string;
+  target_machine?: string | null;
+  claimed_by?: string | null;
+  needs?: { tools?: string[]; [key: string]: unknown } | null;
+  project?: string | null;
+  cwd?: string | null;
+  created_at?: string;
+  updated_at?: string;
+  expires_at?: string | null;
+}
+
+export interface FleetCheckout {
+  id?: number;
+  machine: string;
+  path: string;
+  git_remote_norm?: string | null;
+  repo_slug?: string | null;
+  is_primary?: boolean;
+}
+
+export interface FleetRouting {
+  project_kind: ProjectKind;
+  preferred_machine?: string | null;
+  personal_cwd?: string | null;
+  routing_note?: string;
+  name_locked?: boolean;
+  last_live_activity_at?: string | null;
+  checkouts?: FleetCheckout[];
+  aliases?: string[];
+}
+
+export interface FleetProject {
+  id: number;
+  name: string;
+  description?: string;
+  status: ProjectStatus;
+  created_at: string;
+  updated_at: string;
+  last_activity?: string;
+  routing?: FleetRouting | null;
+  project_kind?: ProjectKind;
+  preferred_machine?: string | null;
+  routing_note?: string;
+  checkouts?: FleetCheckout[];
+  hosts?: string[];
+  has_live_work?: boolean;
+  workspaces?: FleetWorkspace[];
+  panes: FleetPane[];
+  queued_jobs?: FleetQueuedJob[];
+  queued_tasks?: Task[];
+  unlinked_running_tasks?: Task[];
+  stale_queued_jobs?: FleetQueuedJob[];
+  history?: {
+    tasks?: Task[];
+    sessions?: HistorySession[];
+  };
+  task_counts?: TaskCounts;
+  counts?: {
+    live_panes?: number;
+    offline_panes?: number;
+    ai_panes?: number;
+    shell_panes?: number;
+    working?: number;
+    blocked?: number;
+    cached_offline_blocked?: number;
+    shells?: number;
+    queued?: number;
+    queued_jobs?: number;
+    queued_tasks?: number;
+    stale_queued_jobs?: number;
+    unlinked_running?: number;
+    unlinked_running_tasks?: number;
+    archived_tasks?: number;
+    archived_sessions?: number;
+  };
+}
+
+export interface FleetTotals {
+  working: number;
+  blocked: number;
+  cached_offline_blocked?: number;
+  queued: number;
+  unlinked_running?: number;
+  stale_queued?: number;
+  live_panes?: number;
+  offline_panes?: number;
+  unsorted_workspaces?: number;
+  projects?: number;
+}
+
+export interface FleetResponse {
+  generated_at: string;
+  sync_mode?: string;
+  dormant_after_hours?: number;
+  totals: FleetTotals;
+  machines: FleetMachine[];
+  projects: FleetProject[];
+  unsorted_workspaces: FleetWorkspace[];
+  ignored_workspaces?: FleetWorkspace[];
+  unlinked_running_tasks?: Task[];
+  stale_queued_jobs?: FleetQueuedJob[];
+}
+
+export interface LinkWorkspaceRequest {
+  binding_id?: number;
+  machine?: string;
+  workspace_id?: string;
+  project_id: number;
+  add_alias?: boolean;
+  client_op_id?: string;
+}
+
+export interface CreateProjectFromWorkspaceRequest {
+  binding_id?: number;
+  machine?: string;
+  workspace_id?: string;
+  name?: string;
+  description?: string;
+  project_kind?: ProjectKind;
+  preferred_machine?: string | null;
+  personal_cwd?: string | null;
+  routing_note?: string;
+  add_alias?: boolean;
+  client_op_id?: string;
+}
+
+export interface IgnoreWorkspaceRequest {
+  binding_id?: number;
+  machine?: string;
+  workspace_id?: string;
+  ignored: boolean;
+  client_op_id?: string;
+}
+
+export interface RebindWorkspaceRequest {
+  machine: string;
+  workspace_id: string;
+  generation?: number;
+  binding_id?: number;
+  role: 'project' | 'unsorted' | 'ignored';
+  project_id?: number | null;
+}
+
+export interface CreateProjectRequest {
+  name: string;
+  description?: string;
+}
+
+export interface UpdateProjectRoutingRequest {
+  project_kind?: ProjectKind;
+  preferred_machine?: string | null;
+  personal_cwd?: string | null;
+  routing_note?: string;
+}
+
+export interface HistorySession {
+  id: number;
+  session_key?: string;
+  project_id?: number | null;
+  task_id?: number | null;
+  machine?: string | null;
+  provider?: string | null;
+  title?: string | null;
+  status?: string | null;
+  summary?: string | null;
+  recorded_at?: string;
+  updated_at?: string;
+  ended_at?: string | null;
 }
 
 export type ChatRole = 'user' | 'orchestrator' | 'event' | 'system';

@@ -3,15 +3,16 @@
 
 import { DEFAULTS, loadSettings, saveSettings, POLL_INTERVALS, type Settings } from './settings';
 import { paneIndex, type PaneIndex } from './live';
-import type { Machine, MachinesMeta, Pane } from './types';
+import type { FleetPane, FleetProject, FleetResponse, Machine, MachinesMeta, Pane } from './types';
 
 export type Tab = 'fleet' | 'chat' | 'usage';
-export type FleetRoot = 'sessions' | 'projects';
+export type FleetRoot = 'fleet' | 'sessions' | 'projects';
 
 export type FleetRoute =
+  | { screen: 'fleet' }
   | { screen: 'projects' }
   | { screen: 'project'; projectId: number }
-  | { screen: 'task'; taskId: number; projectId: number }
+  | { screen: 'task'; taskId: number; projectId: number; paneId?: string; paneMeta?: FleetPane }
   /**
    * A session addressed by its pane, with no projtrack task in the way.
    *
@@ -23,7 +24,7 @@ export type FleetRoute =
    * opened onto a dead pane. This route addresses the pane the bridge is
    * actually serving, so every live session can be opened and answered.
    */
-  | { screen: 'session'; paneId: string }
+  | { screen: 'session'; paneId: string; paneMeta?: FleetPane }
   /** The list of those sessions, straight from the bridge's /panes. */
   | { screen: 'sessions' };
 
@@ -32,9 +33,14 @@ class AppStore {
   settingsLoaded = $state(false);
 
   tab = $state<Tab>('fleet');
-  /** The Fleet stack. Index 0 is the active Fleet root: Sessions by default, or Projects. */
-  stack = $state<FleetRoute[]>([{ screen: 'sessions' }]);
+  /** The Fleet stack. Index 0 is the active Fleet root: Unified Fleet by default, falling back to Sessions/Projects on legacy hubs. */
+  stack = $state<FleetRoute[]>([{ screen: 'fleet' }]);
   settingsOpen = $state(false);
+
+  /** Latest Unified Fleet snapshot from GET /projtrack/fleet (Phase 2B). */
+  fleet = $state<FleetResponse | null>(null);
+  /** True only when GET /projtrack/fleet returned 404/501 on an older hub. */
+  fleetLegacyFallback = $state(false);
 
   /** Scroll offsets kept per tab so switching tabs restores position. */
   scroll = $state<Record<string, number>>({});
@@ -88,7 +94,10 @@ class AppStore {
   }
 
   get fleetRoot(): FleetRoot {
-    return this.stack[0]?.screen === 'projects' ? 'projects' : 'sessions';
+    const first = this.stack[0]?.screen;
+    if (first === 'fleet') return 'fleet';
+    if (first === 'projects') return 'projects';
+    return 'sessions';
   }
 
   get offline(): boolean {
@@ -96,7 +105,62 @@ class AppStore {
   }
 
   get needsAttention(): boolean {
+    if (this.fleet) return (this.fleet.totals?.blocked ?? 0) > 0;
     return this.panes.some((p) => p.agent_status === 'blocked');
+  }
+
+  /** Lookup map of Fleet panes keyed by bridge_pane_id and pane_id. */
+  get fleetPaneIndex(): Map<string, FleetPane> {
+    const map = new Map<string, FleetPane>();
+    if (!this.fleet) return map;
+    const add = (p: FleetPane) => {
+      if (p.bridge_pane_id) map.set(p.bridge_pane_id, p);
+      if (p.pane_id && !map.has(p.pane_id)) map.set(p.pane_id, p);
+    };
+    for (const proj of this.fleet.projects ?? []) {
+      for (const p of proj.panes ?? []) add(p);
+    }
+    for (const ws of this.fleet.unsorted_workspaces ?? []) {
+      for (const p of ws.panes ?? []) add(p);
+    }
+    for (const ws of this.fleet.ignored_workspaces ?? []) {
+      for (const p of ws.panes ?? []) add(p);
+    }
+    return map;
+  }
+
+  fleetPaneFor(bridgePaneId: string | undefined): FleetPane | undefined {
+    if (!bridgePaneId) return undefined;
+    return this.fleetPaneIndex.get(bridgePaneId);
+  }
+
+  fleetProjectFor(projectId: number): FleetProject | undefined {
+    return this.fleet?.projects?.find((p) => p.id === projectId);
+  }
+
+  isFleetMachineOffline(machine: string): boolean {
+    const m = this.fleet?.machines?.find(
+      (x) => x.machine === machine || x.config_name === machine
+    );
+    return m ? m.reachable === false : false;
+  }
+
+  setFleet(data: FleetResponse) {
+    this.fleet = data;
+    this.fleetLegacyFallback = false;
+  }
+
+  /**
+   * Graceful legacy hub fallback when GET /projtrack/fleet returns 404/501.
+   * Switches Fleet root to Phase 0 Sessions/Projects without losing navigation.
+   */
+  enableLegacyFleetFallback() {
+    this.fleetLegacyFallback = true;
+    this.fleet = null;
+    if (this.stack[0]?.screen === 'fleet') {
+      const tail = this.stack.slice(1);
+      this.stack = [{ screen: 'sessions' }, ...tail];
+    }
   }
 
   /** Pane lookup by id, rebuilt only when the pane list itself changes. */
@@ -182,17 +246,26 @@ class AppStore {
     });
   }
 
-  /** Open a session by its bridge pane id, from the Sessions list or a chat event. */
-  openSession(paneId: string) {
-    // Sessions is the Fleet root, so Back from a session deep-linked out of
-    // chat lands straight on the Sessions list.
-    this.stack = [{ screen: 'sessions' }, { screen: 'session', paneId }];
+  /** Open a session by its bridge pane id, from Fleet, Sessions, or a chat event. */
+  openSession(paneId: string, paneMeta?: FleetPane) {
+    const root: FleetRoute =
+      this.fleetRoot === 'fleet' && !this.fleetLegacyFallback
+        ? { screen: 'fleet' }
+        : { screen: 'sessions' };
+    this.stack = [
+      root,
+      paneMeta ? { screen: 'session', paneId, paneMeta } : { screen: 'session', paneId },
+    ];
     this.setTab('fleet');
   }
 
   /** Deep link from a chat event: push the task and switch to Fleet. */
   openTask(taskId: number, projectId: number) {
-    this.stack = [{ screen: 'projects' }, { screen: 'project', projectId }, { screen: 'task', taskId, projectId }];
+    const root: FleetRoute =
+      this.fleetRoot === 'fleet' && !this.fleetLegacyFallback
+        ? { screen: 'fleet' }
+        : { screen: 'projects' };
+    this.stack = [root, { screen: 'project', projectId }, { screen: 'task', taskId, projectId }];
     this.setTab('fleet');
   }
 

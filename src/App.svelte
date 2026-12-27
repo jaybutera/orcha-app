@@ -3,6 +3,7 @@
   import Toast from './components/Toast.svelte';
   import OfflineStrip from './components/OfflineStrip.svelte';
   import EmptyState from './components/EmptyState.svelte';
+  import Fleet from './screens/Fleet.svelte';
   import Projects from './screens/Projects.svelte';
   import ProjectDetail from './screens/ProjectDetail.svelte';
   import TaskDetail from './screens/TaskDetail.svelte';
@@ -14,7 +15,7 @@
   import { apiFailureText, bridge, projtrack } from './lib/api';
   import { paneIdForRef } from './lib/pane-id';
   import { startChatWatch } from './lib/chat-watch';
-  import type { Task } from './lib/types';
+  import type { FleetPane, Task } from './lib/types';
   import { onMount } from 'svelte';
 
   let wide = $state(false);
@@ -33,8 +34,9 @@
 
   function openProject(id: number) {
     if (wide) {
+      const rootScreen = fleetRoot === 'fleet' ? 'fleet' : 'projects';
       app.transition(() => {
-        app.stack = [{ screen: 'projects' }, { screen: 'project', projectId: id }];
+        app.stack = [{ screen: rootScreen }, { screen: 'project', projectId: id }];
       });
       return;
     }
@@ -45,10 +47,22 @@
     app.push({ screen: 'task', taskId: task.id, projectId: task.project_id });
   }
 
-  function openSession(paneId: string) {
-    if (wide && fleetRoot === 'sessions') {
+  function openFleetPane(pane: FleetPane) {
+    const paneId = pane.bridge_pane_id || pane.pane_id;
+    if (wide && fleetRoot === 'fleet') {
       app.transition(() => {
-        app.stack = [{ screen: 'sessions' }, { screen: 'session', paneId }];
+        app.stack = [{ screen: 'fleet' }, { screen: 'session', paneId, paneMeta: pane }];
+      });
+      return;
+    }
+    app.push({ screen: 'session', paneId, paneMeta: pane });
+  }
+
+  function openSession(paneId: string) {
+    if (wide && (fleetRoot === 'sessions' || fleetRoot === 'fleet')) {
+      const rootScreen = fleetRoot === 'fleet' ? 'fleet' : 'sessions';
+      app.transition(() => {
+        app.stack = [{ screen: rootScreen }, { screen: 'session', paneId }];
       });
       return;
     }
@@ -191,10 +205,18 @@
   {:else if app.tab === 'usage'}
     <div class="pane full"><Usage /></div>
   {:else if wide}
-    <!-- 3.3 master-detail: active Fleet root (Sessions by default, or Projects) at 320px, detail in the second column. -->
+    <!-- 3.3 master-detail: Unified Fleet by default (or Phase 0 Sessions/Projects on legacy hubs) at 320px, detail in the second column. -->
     <div class="split">
       <div class="master">
-        {#if fleetRoot === 'projects'}
+        {#if fleetRoot === 'fleet'}
+          <Fleet
+            onOpenProject={openProject}
+            onOpenPane={openFleetPane}
+            onOpenSession={openSession}
+            selectedProjectId={selectedProjectId}
+            selectedPaneId={selectedPaneId}
+          />
+        {:else if fleetRoot === 'projects'}
           <Projects
             onOpenProject={openProject}
             onSelectRoot={selectFleetRoot}
@@ -213,6 +235,7 @@
           {#key route.taskId}
             <TaskDetail
               taskId={route.taskId}
+              paneMeta={route.paneMeta}
               onBack={() => app.pop()}
               onComposerFocus={(f) => (composerFocused = f)}
             />
@@ -221,6 +244,7 @@
           {#key route.paneId}
             <TaskDetail
               paneId={route.paneId}
+              paneMeta={route.paneMeta}
               onBack={() => app.pop()}
               onComposerFocus={(f) => (composerFocused = f)}
             />
@@ -231,16 +255,30 @@
               projectId={route.projectId}
               onBack={() => app.pop()}
               onOpenTask={openTask}
+              onOpenPane={openFleetPane}
+              onOpenSession={openSession}
             />
           {/key}
         {:else}
-          <EmptyState text={fleetRoot === 'projects' ? 'Select a project' : 'Select a session'} />
+          <EmptyState
+            text={fleetRoot === 'fleet'
+              ? 'Select a project or tab'
+              : fleetRoot === 'projects'
+                ? 'Select a project'
+                : 'Select a session'}
+          />
         {/if}
       </div>
     </div>
   {:else}
     <div class="pane full">
-      {#if route.screen === 'sessions'}
+      {#if route.screen === 'fleet'}
+        <Fleet
+          onOpenProject={openProject}
+          onOpenPane={openFleetPane}
+          onOpenSession={openSession}
+        />
+      {:else if route.screen === 'sessions'}
         <Sessions onOpenSession={openSession} onSelectRoot={selectFleetRoot} />
       {:else if route.screen === 'projects'}
         <Projects onOpenProject={openProject} onSelectRoot={selectFleetRoot} />
@@ -251,6 +289,8 @@
               projectId={route.projectId}
               onBack={() => app.pop()}
               onOpenTask={openTask}
+              onOpenPane={openFleetPane}
+              onOpenSession={openSession}
             />
           </div>
         {/key}
@@ -259,6 +299,7 @@
           <div class="pushed">
             <TaskDetail
               taskId={route.taskId}
+              paneMeta={route.paneMeta}
               onBack={() => app.pop()}
               onComposerFocus={(f) => (composerFocused = f)}
             />
@@ -269,6 +310,7 @@
           <div class="pushed">
             <TaskDetail
               paneId={route.paneId}
+              paneMeta={route.paneMeta}
               onBack={() => app.pop()}
               onComposerFocus={(f) => (composerFocused = f)}
             />
