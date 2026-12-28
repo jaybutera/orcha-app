@@ -593,9 +593,10 @@ export function extractOccupantFromRead(read?: Partial<PaneRead> | null): PaneOc
   if (!terminal_id) return null;
   return {
     terminal_id,
-    provider: normProvider(read.provider),
+    provider: normProvider(read.provider, read.has_agent),
     agent_session_id: normSessionId(read.agent_session_id, read.session_id),
     occupancy_seq: normOccupancySeq(read.occupancy_seq),
+    has_agent: read.has_agent,
     source: 'read',
   };
 }

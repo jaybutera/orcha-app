@@ -23,6 +23,8 @@
     ApiError,
     apiFailureText,
     bridge,
+    guardedIoUnsupportedReason,
+    isGuardedIoUnsupportedError,
     isOccupantChangedError,
     occupantChangedReason,
     PANE_LINES,
@@ -148,9 +150,13 @@
   /** Set when occupant identity changed (live poll mismatch or HTTP 409). */
   let occupantConflict = $state<string | null>(null);
   let refreshingConflict = $state(false);
-  /** Set while verifying initial occupant identity on guarded hubs (Audit B4). */
+  /** Set while verifying initial occupant identity on cold start / guarded hubs (Audit B1/B4). */
   let identityLoading = $state(false);
   let identityError = $state<string | null>(null);
+  /** Positively set ONLY after live `/panes/:id` proves a legacy hub without `terminal_id`. */
+  let paneProbeLegacy = $state(false);
+  /** Set when a guarded write returns HTTP 501 `guarded_io_unsupported` (Phase 2A §3.2). */
+  let guardedUnsupportedNote = $state<string | null>(null);
   let destroyed = false;
 
   /** Locally echoed sends, shown at 60% until the pane read contains them or 5s
@@ -174,41 +180,47 @@
   let expanding = $state(false);
 
   /**
+   * When Fleet is active and a task is opened by `taskId`, resolve the exact
+   * verified Fleet pane associated with this task so a moved task ALWAYS targets
+   * its verified `bridge_pane_id` rather than a recycled historical `session_ref`
+   * (Audit v2 B2).
+   */
+  const verifiedTaskPane = $derived(
+    !sessionOnly ? app.verifiedFleetPaneForTask(taskId) : undefined
+  );
+
+  /**
    * The bridge pane id for this task's session.
    *
    * The ledger stores `box:w6:p1` and the bridge addresses `box/w6:p1`, so
    * every call that reaches a pane goes through this rather than through
-   * session_ref directly. Local sessions come back unchanged.
+   * session_ref directly. When Fleet provides a verified task pane, that exact
+   * `bridge_pane_id` supersedes any stale historical `session_ref`.
    */
   const bridgePaneId = $derived(
-    // A pane id from the Sessions list is already the bridge's own spelling;
-    // it came from /panes. Only a ledger ref needs translating.
-    paneId ?? paneIdForRef(task?.session_ref, app.machineNames)
+    paneId ??
+      (verifiedTaskPane
+        ? verifiedTaskPane.bridge_pane_id
+        : paneIdForRef(task?.session_ref, app.machineNames))
   );
   /**
    * Which machine this session is on, shown when it is not this laptop.
-   *
-   * Read out of the pane id itself, never looked up in the pane list. The
-   * bridge drops an unreachable machine's panes from /panes, so a lookup
-   * answers `local` exactly when the forward to that machine has died — and
-   * `local` is what silences the machine-down banner, ungates the poll, and
-   * leaves a stale transcript on screen under a live-looking header while every
-   * read returns 503. The id is the one signal that survives the outage.
    */
   const sessionMachine = $derived(
-    paneId ? machineForPaneId(paneId) : machineForRef(task?.session_ref, app.machineNames)
+    paneId
+      ? machineForPaneId(paneId)
+      : verifiedTaskPane
+        ? machineForPaneId(verifiedTaskPane.bridge_pane_id)
+        : machineForRef(task?.session_ref, app.machineNames)
   );
   /**
    * True while a `<machine>:<id>` ref has no machine list to resolve against.
-   *
-   * Reading the pane in this window asks the bridge for `box:wC:p1`, an id it
-   * has never issued, and gets HTTP 404 back for a session that is working.
-   * Nothing calls the bridge until the list lands.
+   * Verified Fleet panes already carry a bridge-issued `bridge_pane_id`.
    */
-  // A pane id from /panes is never pending: it is the id the bridge issued, so
-  // there is no machine list to wait for and no ref to translate.
   const refPending = $derived(
-    sessionOnly ? false : isRefUnresolved(task?.session_ref, app.machineNames)
+    sessionOnly || Boolean(verifiedTaskPane)
+      ? false
+      : isRefUnresolved(task?.session_ref, app.machineNames)
   );
 
   /**
@@ -279,26 +291,25 @@
    */
   const paneReallyGone = $derived(paneIsGone(paneGone, paneListed));
 
-  // A session opened on its pane is always the live view: there is no ledger
-  // row to consult and no history list to fall back to. It stays live even
-  // once the agent goes idle or done, because reading what it said and
-  // answering it is the whole reason the screen was opened.
   // Unlinked running tasks NEVER open in live mode (Audit B2).
+  // Verified Fleet task panes open live even if historical `session_ref` is empty/stale.
   const isLive = $derived(
     taskIsUnlinked
       ? false
       : sessionOnly
         ? !paneReallyGone
-        : !!task && !!task.session_ref && (task.status === 'running' || forceLive) && !paneReallyGone
+        : !!task &&
+            (Boolean(verifiedTaskPane) || Boolean(task.session_ref)) &&
+            (task.status === 'running' || forceLive) &&
+            !paneReallyGone
   );
 
   const shouldPoll = $derived(
     taskIsUnlinked
       ? false
       : shouldPollPane({
-          hasSession: sessionOnly || (!!task && !!task.session_ref),
-          // No ledger to ask. The pane itself is the only authority here, and the
-          // poll is what keeps a working session's text arriving.
+          hasSession:
+            sessionOnly || Boolean(verifiedTaskPane) || (!!task && !!task.session_ref),
           ledgerRunning: sessionOnly || task?.status === 'running',
           forceLive,
           refPending,
@@ -454,6 +465,12 @@
     // Already in the live view, or explicitly unlinked: never offer a recycled ref.
     if (sessionOnly || taskIsUnlinked) return;
     if (!task?.session_ref || task.status === 'running') return;
+    // When Fleet is active, never probe a historical session_ref unless Fleet
+    // verified a live pane belonging to this exact task (Audit v2 B2).
+    if (app.fleet && !app.fleetLegacyFallback && !verifiedTaskPane) {
+      sessionAlive = false;
+      return;
+    }
     // Same unresolved-ref race as readPane: a 404 here would report a live
     // session on another machine as dead.
     if (refPending) return;
@@ -565,6 +582,9 @@
       if (resolved.occupant) {
         pinnedOccupant = resolved.occupant;
         identityError = null;
+        // Clear any pre-pin draft so text entered before identity resolved can
+        // never retarget onto a newly observed occupant (Audit v2 B1).
+        draftEpoch += 1;
       }
       return;
     }
@@ -603,8 +623,8 @@
   }
 
   /**
-   * Actively fetch live occupant identity for newly opened tabs & deep links
-   * before enabling guarded writes (Audit B4).
+   * Actively fetch live occupant identity on cold start, newly opened tabs, and
+   * deep links before enabling writes (Audit v2 B1 & B4).
    */
   async function fetchPaneIdentity(paneIdValue: string): Promise<void> {
     if (!paneIdValue || taskIsUnlinked || refPending || offlineLocked) return;
@@ -617,10 +637,25 @@
           const p = await bridge.pane(app.settings, paneIdValue);
           if (destroyed) return;
           freshPaneMeta = p;
-          if (extractOccupantFromPane(p, 'pane')) gotAny = true;
-        } catch {
-          /* continue to syncPane */
+          if (extractOccupantFromPane(p, 'pane')) {
+            gotAny = true;
+            paneProbeLegacy = false;
+          } else if (!guardedMode) {
+            // Live `/panes/:id` answered 200 without `terminal_id` on a non-guarded hub.
+            paneProbeLegacy = true;
+          }
+        } catch (err) {
+          if (destroyed) return;
+          if (
+            !guardedMode &&
+            err instanceof ApiError &&
+            (err.status === 404 || err.status === 501)
+          ) {
+            paneProbeLegacy = true;
+          }
         }
+      } else if (!guardedMode) {
+        paneProbeLegacy = true;
       }
       if (!app.fleetLegacyFallback && typeof projtrack.syncPane === 'function') {
         try {
@@ -629,7 +664,10 @@
           if (destroyed) return;
           if (res?.found && res.pane) {
             syncPaneMeta = res.pane;
-            if (extractOccupantFromSyncPane(res.pane)) gotAny = true;
+            if (extractOccupantFromSyncPane(res.pane)) {
+              gotAny = true;
+              paneProbeLegacy = false;
+            }
           }
         } catch {
           /* optional on older hubs */
@@ -653,7 +691,13 @@
     if (isOccupantChangedError(err)) {
       // Never retry into a changed occupant; pause composer and ask user to refresh.
       occupantConflict = occupantChangedReason(err);
+      guardedUnsupportedNote = null;
       app.showToast('Pane occupant changed — refresh before sending', 'alert');
+      return false;
+    }
+    if (isGuardedIoUnsupportedError(err)) {
+      guardedUnsupportedNote = guardedIoUnsupportedReason(err);
+      app.showToast('Guarded write not supported for this operation', 'alert');
       return false;
     }
     app.showToast(err instanceof Error ? err.message : 'Send failed', 'alert');
@@ -661,13 +705,22 @@
   }
 
   /**
-   * Synchronous pre-flight guard check right before any send/keys/text call (Audit B1 & B4).
-   * Prevents drafts from ever silently targeting a replacement occupant or firing unguarded
-   * before identity verification completes on guarded hubs.
+   * Synchronous pre-flight guard check right before any send/keys/text call (Audit v2 B1/B2/B4).
+   * Prevents cold-start unguarded sends, draft retargeting, or mismatched task destinations.
    */
   function preflightGuardCheck(): boolean {
     if (taskIsUnlinked || refPending || offlineLocked || occupantConflict) return false;
-    if (guardedMode && !pinnedOccupant) {
+    // B2 defense-in-depth: when Fleet is active for a running task, require the
+    // destination to match the task's exact verified Fleet pane.
+    if (!sessionOnly && app.fleet && !app.fleetLegacyFallback && task?.status === 'running') {
+      if (!verifiedTaskPane || bridgePaneId !== verifiedTaskPane.bridge_pane_id) {
+        app.showToast('No verified live pane for this task — nothing sent', 'alert');
+        return false;
+      }
+    }
+    // B1/B4 cold-start defense: never allow unguarded sends until either a verified
+    // occupant is pinned OR legacy compatibility has been positively established.
+    if (identityUnverified) {
       identityError = 'Pane occupant identity is not verified yet — refresh before sending.';
       app.showToast('Verifying pane identity — nothing sent', 'alert');
       return false;
@@ -686,9 +739,9 @@
   }
 
   /**
-   * Require a successful, consistent live identity + transcript refresh before
-   * clearing a 409/mismatch conflict lock (Audit B3). Clears any stale draft
-   * composed for the previous occupant once the new occupant is confirmed (Audit B1).
+   * Require a successful, LIVE, consistent occupant + transcript refresh before
+   * clearing a 409/mismatch conflict lock (Audit v2 B3). Cached Fleet/sync data
+   * alone can NEVER unlock a conflict when live lookups fail.
    */
   async function refreshAfterConflict() {
     const paneIdValue = bridgePaneId;
@@ -703,43 +756,47 @@
       if (typeof bridge.pane === 'function') {
         try {
           const p = await bridge.pane(app.settings, paneIdValue);
+          if (destroyed) return;
           freshPaneMeta = p;
           liveCandidate = extractOccupantFromPane(p, 'pane');
         } catch {
-          /* handled by strict verification below */
+          /* handled by strict live confirmation below */
         }
       }
       if (typeof bridge.panes === 'function') {
         try {
           const all = await bridge.panes(app.settings);
+          if (destroyed) return;
           app.setPanes(all.panes ?? []);
           if (!liveCandidate) {
             const hit = (all.panes ?? []).find((x) => x.pane_id === paneIdValue);
             liveCandidate = extractOccupantFromPane(hit, 'live');
           }
         } catch {
-          /* handled by strict verification below */
+          /* handled by strict live confirmation below */
         }
       }
       if (!app.fleetLegacyFallback && typeof projtrack.syncPane === 'function') {
         try {
           const { machine, barePaneId } = syncLookupTarget(paneIdValue);
           const res = await projtrack.syncPane(app.settings, { machine, paneId: barePaneId });
+          if (destroyed) return;
           if (res?.found && res.pane) {
             syncPaneMeta = res.pane;
             syncCandidate = extractOccupantFromSyncPane(res.pane);
           }
         } catch {
-          /* handled by strict verification below */
+          /* optional on older hubs */
         }
       }
       if (!app.fleetLegacyFallback && typeof projtrack.fleet === 'function') {
         try {
           const refreshed = await projtrack.fleet(app.settings);
+          if (destroyed) return;
           app.setFleet(refreshed);
           fleetCandidate = extractOccupantFromFleetPane(app.fleetPaneFor(paneIdValue));
         } catch {
-          /* handled by strict verification below */
+          /* handled by strict live confirmation below */
         }
       }
 
@@ -755,6 +812,17 @@
         occupantConflict =
           'Could not read the pane to confirm its new occupant — composer remains locked.';
         app.showToast('Refresh failed — composer remains locked', 'alert');
+        return;
+      }
+
+      // B3: Require positive LIVE occupant confirmation (`bridge.pane`, `bridge.panes`,
+      // or `bridge.read` carrying `terminal_id`). Cached Fleet/sync metadata alone
+      // must NEVER clear a conflict lock when live bridge lookups fail.
+      const hasLiveConfirmation = Boolean(liveCandidate || readCandidate);
+      if (!hasLiveConfirmation) {
+        occupantConflict =
+          'Could not confirm the live pane occupant (live lookup unavailable) — composer remains locked.';
+        app.showToast('Live occupant check failed — composer remains locked', 'alert');
         return;
       }
 
@@ -781,6 +849,7 @@
       pinnedOccupant = resolved.occupant;
       occupantConflict = null;
       identityError = null;
+      guardedUnsupportedNote = null;
       draftEpoch += 1;
       app.showToast('Pane refreshed');
     } finally {
@@ -867,10 +936,10 @@
 
   onMount(() => {
     // A session opened on its pane reads immediately (unless cached offline):
-    // nothing has to be fetched first to learn which pane it is.
+    // always run identity verification on cold start unless legacy fallback is already confirmed.
     if (sessionOnly && !fleetOffline && !fleetMachineOffline) {
       void readPane();
-      if (guardedMode && !pinnedOccupant && bridgePaneId) {
+      if (!pinnedOccupant && !app.fleetLegacyFallback && bridgePaneId) {
         void fetchPaneIdentity(bridgePaneId);
       }
     }
@@ -880,12 +949,12 @@
       if (
         !sessionOnly &&
         task?.status === 'running' &&
-        task.session_ref &&
+        (Boolean(verifiedTaskPane) || Boolean(task.session_ref)) &&
         !fleetOffline &&
         !fleetMachineOffline
       ) {
         void readPane();
-        if (guardedMode && !pinnedOccupant && bridgePaneId) {
+        if (!pinnedOccupant && !app.fleetLegacyFallback && bridgePaneId) {
           void fetchPaneIdentity(bridgePaneId);
         }
       }
@@ -918,7 +987,7 @@
     const now = offlineLocked;
     if (wasOfflineLocked && !now && !taskIsUnlinked && bridgePaneId) {
       void readPane();
-      if (guardedMode) void fetchPaneIdentity(bridgePaneId);
+      if (!app.fleetLegacyFallback) void fetchPaneIdentity(bridgePaneId);
     }
     wasOfflineLocked = now;
   });
@@ -933,15 +1002,26 @@
     const pending = refPending;
     if (wasPending && !pending) {
       paneGone = false;
-      if (shouldPoll) void readPane();
-      else void checkSession();
+      if (shouldPoll) {
+        void readPane();
+        if (!pinnedOccupant && !app.fleetLegacyFallback && bridgePaneId) {
+          void fetchPaneIdentity(bridgePaneId);
+        }
+      } else {
+        void checkSession();
+      }
     }
     wasPending = pending;
   });
 
   // Opening the live view of a still-alive finished session starts its poll.
   $effect(() => {
-    if (forceLive && !paneText) void readPane();
+    if (forceLive && !paneText && !taskIsUnlinked) {
+      void readPane();
+      if (!pinnedOccupant && !app.fleetLegacyFallback && bridgePaneId) {
+        void fetchPaneIdentity(bridgePaneId);
+      }
+    }
   });
 
   /**
@@ -990,8 +1070,19 @@
     );
   });
 
-  /** On guarded hubs, never permit sending until a verified occupant identity is pinned (Audit B4). */
-  const identityUnverified = $derived(guardedMode && !pinnedOccupant);
+  /**
+   * Default to LOCKED on cold start until either occupant identity resolves OR
+   * legacy compatibility has been positively established (Audit v2 B1 & B4).
+   */
+  const legacyConfirmed = $derived(
+    !guardedMode &&
+      (app.fleetLegacyFallback ||
+        (paneAnswered &&
+          !lastReadMeta?.terminal_id &&
+          (!currentPane || !currentPane.terminal_id) &&
+          paneProbeLegacy))
+  );
+  const identityUnverified = $derived(!pinnedOccupant && !legacyConfirmed);
 
   const composerDisabled = $derived(
     paneReallyGone || refPending || offlineLocked || !!occupantConflict || identityUnverified
@@ -1001,13 +1092,17 @@
       ? 'Pane occupant changed — refresh to send'
       : offlineLocked
         ? `${offlineHostName} is offline — reconnect to send`
-        : identityUnverified
-          ? identityLoading
-            ? 'Verifying pane identity…'
-            : 'Pane identity unverified — refresh to send'
-          : isShellPane
+        : refPending
+          ? isShellPane
             ? 'Run shell command…'
             : 'Message this session…'
+          : identityUnverified
+            ? identityLoading || !paneAnswered
+              ? 'Verifying pane identity…'
+              : 'Pane identity unverified — refresh to send'
+            : isShellPane
+              ? 'Run shell command…'
+              : 'Message this session…'
   );
 </script>
 
@@ -1019,7 +1114,7 @@
              session the way the task does; the bridge's own id otherwise. -->
         <LiveStatusLine
           agentStatus={headerStatus}
-          paneId={task?.session_ref ?? bridgePaneId}
+          paneId={verifiedTaskPane?.bridge_pane_id ?? task?.session_ref ?? bridgePaneId}
           machine={sessionMachine}
           label={sessionOnly ? undefined : paneLabel}
         />
@@ -1185,6 +1280,21 @@
           onclick={() => void refreshAfterConflict()}
         >
           {refreshingConflict || identityLoading ? 'Refreshing…' : 'Refresh pane'}
+        </button>
+      </div>
+    {/if}
+    {#if guardedUnsupportedNote}
+      <div class="conflict-banner" role="alert" data-testid="guarded-unsupported-banner">
+        <div class="conflict-text">
+          <strong>Guarded write not supported</strong>
+          <span>{guardedUnsupportedNote}</span>
+        </div>
+        <button
+          type="button"
+          class="conflict-refresh"
+          onclick={() => (guardedUnsupportedNote = null)}
+        >
+          Dismiss
         </button>
       </div>
     {/if}

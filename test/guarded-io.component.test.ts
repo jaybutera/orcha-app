@@ -647,3 +647,304 @@ describe('Astra Audit v1 B1-B4 Regression Tests', () => {
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).disabled).toBe(true);
   });
 });
+
+describe('Astra Audit v2 Regression Tests (B1-B4 & Section 5/6)', () => {
+  it('v2 B1 & B4: cold-start composer defaults to locked until occupant identity resolves (prevents unguarded sends & pre-identity draft retargeting)', async () => {
+    // Cold start: Fleet is null, panes list has no terminal_id, read + pane + syncPane are pending.
+    app.fleet = null;
+    app.fleetLegacyFallback = false;
+    app.setPanes([]);
+    app.panesKnown = false;
+
+    const pendingRead = deferred<{
+      pane_id: string;
+      machine: string;
+      agent_status: 'idle';
+      read_at: string;
+      text: string;
+      terminal_id?: string;
+      provider?: string;
+      has_agent?: boolean;
+      agent_session_id?: string;
+      occupancy_seq?: number;
+    }>();
+    const pendingPane = deferred<Pane>();
+    const pendingSync = deferred<SyncPaneResponse>();
+    readMock.mockReturnValueOnce(pendingRead.promise);
+    paneMock.mockReturnValueOnce(pendingPane.promise);
+    syncPaneMock.mockReturnValueOnce(pendingSync.promise);
+
+    render(TaskDetail, {
+      props: {
+        paneId: 'w2:p1',
+        onBack: vi.fn(),
+      },
+    });
+    await flush();
+
+    // Composer MUST be locked on cold start — no unguarded send possible!
+    const coldBox = screen.getByRole('textbox') as HTMLTextAreaElement;
+    expect(coldBox.disabled).toBe(true);
+    expect(coldBox.placeholder).toContain('Verifying pane identity');
+
+    // Even if input is injected into the disabled textarea and Send is clicked, nothing fires.
+    await fireEvent.input(coldBox, { target: { value: 'old draft' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await flush();
+    expect(sendMock).not.toHaveBeenCalled();
+
+    // Now occupant B resolves from live /read & /panes/:id:
+    // the pre-pin draft MUST be cleared so it cannot retarget onto B!
+    pendingRead.resolve({
+      pane_id: 'w2:p1',
+      machine: 'local',
+      agent_status: 'idle',
+      read_at: '2026-12-27T18:00:00Z',
+      text: '● Replacement B ready',
+      terminal_id: 'term_B',
+      provider: 'claude',
+      has_agent: true,
+      agent_session_id: 'sess_B',
+      occupancy_seq: 1,
+    });
+    pendingPane.resolve({
+      pane_id: 'w2:p1',
+      machine: 'local',
+      workspace_id: 'w2',
+      label: 'Replacement B',
+      cwd: '/tmp',
+      agent_status: 'idle',
+      terminal_id: 'term_B',
+      provider: 'claude',
+      has_agent: true,
+      agent_session_id: 'sess_B',
+      occupancy_seq: 1,
+    });
+    pendingSync.resolve({ found: false, pane: null });
+    await flush();
+
+    const pinnedBox = screen.getByRole('textbox') as HTMLTextAreaElement;
+    expect(pinnedBox.disabled).toBe(false);
+    expect(pinnedBox.value).toBe(''); // pre-identity draft wiped!
+    expect(sendMock).not.toHaveBeenCalled();
+
+    // Subsequent explicitly typed message sends WITH full B guards.
+    await fireEvent.input(pinnedBox, { target: { value: 'fresh prompt for B' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await flush();
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(sendMock).toHaveBeenCalledWith(app.settings, 'w2:p1', 'fresh prompt for B', false, {
+      expected_terminal_id: 'term_B',
+      expected_provider: 'claude',
+      expected_agent_session_id: 'sess_B',
+      expected_occupancy_seq: 1,
+    });
+  });
+
+  it('v2 B2: verified task on w2:p2 targets w2:p2 and NEVER writes to a recycled historical session_ref (w2:p1) occupied by an unrelated agent', async () => {
+    const unrelatedAtOldRef: FleetPane = {
+      ...LIVE_FLEET_PANE,
+      terminal_id: 'term_unrelated',
+      pane_id: 'w2:p1',
+      bridge_pane_id: 'w2:p1',
+      agent_session_id: 'sess_unrelated',
+      occupancy_seq: 1,
+      task: null,
+    };
+    const verifiedMovedPane: FleetPane = {
+      ...LIVE_FLEET_PANE,
+      terminal_id: 'term_task55',
+      pane_id: 'w2:p2',
+      bridge_pane_id: 'w2:p2',
+      agent_session_id: 'sess_task55',
+      occupancy_seq: 4,
+      tab_label: 'Moved Task 55',
+      task: {
+        id: 55,
+        title: 'Scanner audit task',
+        status: 'running',
+        owns_project_id: 1,
+        placement_mismatch: false,
+      },
+    };
+    // Task 55's historical session_ref in projtrack STILL says `w2:p1`!
+    taskMock.mockResolvedValueOnce({
+      id: 55,
+      project_id: 1,
+      title: 'Scanner audit task',
+      status: 'running',
+      session_ref: 'w2:p1',
+      result_summary: '',
+      created_at: '2026-12-27T10:00:00Z',
+      updated_at: '2026-12-27T12:00:00Z',
+      events: [],
+    });
+    app.setFleet(fleetWith([unrelatedAtOldRef, verifiedMovedPane]));
+    app.setPanes([
+      {
+        pane_id: 'w2:p1',
+        machine: 'local',
+        workspace_id: 'w2',
+        label: 'Unrelated Agent',
+        cwd: '/tmp/other',
+        agent_status: 'idle',
+        terminal_id: 'term_unrelated',
+        provider: 'claude',
+        has_agent: true,
+        agent_session_id: 'sess_unrelated',
+      },
+      {
+        pane_id: 'w2:p2',
+        machine: 'local',
+        workspace_id: 'w2',
+        label: 'Moved Task 55',
+        cwd: '/Users/devesh/development/ict-scanner',
+        agent_status: 'idle',
+        terminal_id: 'term_task55',
+        provider: 'claude',
+        has_agent: true,
+        agent_session_id: 'sess_task55',
+      },
+    ]);
+    readMock.mockResolvedValue({
+      pane_id: 'w2:p2',
+      machine: 'local',
+      agent_status: 'idle',
+      read_at: '2026-12-27T18:01:00Z',
+      text: '● Task 55 live on w2:p2',
+      terminal_id: 'term_task55',
+      provider: 'claude',
+      has_agent: true,
+      agent_session_id: 'sess_task55',
+      occupancy_seq: 4,
+    });
+
+    render(TaskDetail, {
+      props: {
+        taskId: 55,
+        onBack: vi.fn(),
+      },
+    });
+    await flush();
+
+    // Must read ONLY w2:p2, NEVER recycled w2:p1!
+    expect(readMock).toHaveBeenCalled();
+    expect(readMock.mock.calls.every((c) => c[1] === 'w2:p2')).toBe(true);
+    expect(readMock.mock.calls.some((c) => c[1] === 'w2:p1')).toBe(false);
+
+    // Sending MUST target w2:p2 with task 55's verified occupant guards, NEVER w2:p1!
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement;
+    await fireEvent.input(box, { target: { value: 'Continue task 55' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await flush();
+
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(sendMock).toHaveBeenCalledWith(app.settings, 'w2:p2', 'Continue task 55', false, {
+      expected_terminal_id: 'term_task55',
+      expected_provider: 'claude',
+      expected_agent_session_id: 'sess_task55',
+      expected_occupancy_seq: 4,
+    });
+  });
+
+  it('v2 B3: partial conflict refresh (live lookups fail, /read lacks identity, Fleet supplies cached identity) MUST keep composer locked', async () => {
+    sendMock.mockRejectedValueOnce(
+      new ApiError('HTTP 409: occupant_changed', 409, 'occupant_changed', {
+        error: 'occupant_changed',
+        code: 'occupant_changed',
+        reason: 'terminal_id changed',
+      })
+    );
+
+    render(TaskDetail, {
+      props: {
+        paneId: 'w2:p1',
+        paneMeta: LIVE_FLEET_PANE,
+        onBack: vi.fn(),
+      },
+    });
+    await flush();
+
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement;
+    await fireEvent.input(box, { target: { value: 'Check status' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await flush();
+    expect(screen.getByTestId('occupant-conflict-banner')).toBeTruthy();
+
+    // Exact Astra v2 B3 scenario:
+    //  - live /panes/:id fails
+    //  - live /panes fails
+    //  - /read succeeds WITHOUT occupant identity
+    //  - Fleet & sync/pane succeed with CACHED identity
+    paneMock.mockRejectedValueOnce(new ApiError('HTTP 503', 503));
+    panesMock.mockRejectedValueOnce(new ApiError('HTTP 503', 503));
+    readMock.mockResolvedValueOnce({
+      pane_id: 'w2:p1',
+      agent_status: 'idle',
+      read_at: '2026-12-27T18:02:00Z',
+      text: 'plain output without identity',
+    });
+    fleetMock.mockResolvedValueOnce(
+      fleetWith([{ ...LIVE_FLEET_PANE, terminal_id: 'term_cached_only', occupancy_seq: 3 }])
+    );
+    syncPaneMock.mockResolvedValueOnce({
+      found: true,
+      pane: {
+        machine: 'macbook',
+        terminal_id: 'term_cached_only',
+        pane_id: 'w2:p1',
+        provider: 'claude',
+        has_agent: true,
+        agent_status: 'idle',
+        agent_session_id: 'sess-aaa',
+        occupancy_seq: 3,
+        state: 'live',
+        workspace_id: 'w2',
+      },
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh pane' }));
+    await flush();
+
+    // Cached Fleet/sync data alone MUST NOT unlock without live confirmation!
+    const banner = screen.getByTestId('occupant-conflict-banner');
+    expect(banner.textContent).toContain('live lookup unavailable');
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).disabled).toBe(true);
+  });
+
+  it('v2 Section 6: clearly communicates HTTP 501 guarded_io_unsupported refusals without claiming success', async () => {
+    const shellPane: FleetPane = {
+      ...LIVE_FLEET_PANE,
+      terminal_id: 'term_shell_1',
+      provider: 'shell',
+      has_agent: false,
+      agent_session_id: null,
+      occupancy_seq: 1,
+    };
+    sendMock.mockRejectedValueOnce(
+      new ApiError('HTTP 501: guarded_io_unsupported', 501, 'guarded_io_unsupported', {
+        error: 'guarded_io_unsupported',
+        code: 'guarded_io_unsupported',
+        reason: 'guarded shell commands cannot be atomically enforced',
+      })
+    );
+
+    render(TaskDetail, {
+      props: {
+        paneId: 'w2:p1',
+        paneMeta: shellPane,
+        onBack: vi.fn(),
+      },
+    });
+    await flush();
+
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement;
+    await fireEvent.input(box, { target: { value: 'pwd' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await flush();
+
+    const unsupported = screen.getByTestId('guarded-unsupported-banner');
+    expect(unsupported.textContent).toContain('Guarded write not supported');
+    expect(unsupported.textContent).toContain('guarded shell commands cannot be atomically enforced');
+  });
+});

@@ -157,6 +157,29 @@ class AppStore {
   }
 
   /**
+   * Returns the exact verified Fleet pane associated with `taskId` (excluding
+   * ignored workspaces per Phase 2A contract), or `undefined` if none exists.
+   *
+   * Used by TaskDetail so a verified task that moved to another pane targets
+   * its exact verified `bridge_pane_id` rather than a recycled historical
+   * `session_ref` (Audit v2 B2).
+   */
+  verifiedFleetPaneForTask(taskId: number | undefined): FleetPane | undefined {
+    if (taskId === undefined || !this.fleet || this.fleetLegacyFallback) return undefined;
+    for (const proj of this.fleet.projects ?? []) {
+      for (const pane of proj.panes ?? []) {
+        if (pane.task?.id === taskId) return pane;
+      }
+    }
+    for (const ws of this.fleet.unsorted_workspaces ?? []) {
+      for (const pane of ws.panes ?? []) {
+        if (pane.task?.id === taskId) return pane;
+      }
+    }
+    return undefined;
+  }
+
+  /**
    * True when Fleet explicitly classifies `taskId` as an unlinked running task
    * (`no_verified_live_pane`), OR when Fleet is active and has no verified live
    * pane linked to that running task (Audit B2).
@@ -168,11 +191,7 @@ class AppStore {
       if ((proj.unlinked_running_tasks ?? []).some((t) => t.id === taskId)) return true;
     }
     if (taskStatus === 'running') {
-      // Check whether any pane in Fleet has a verified task association for this task.
-      for (const pane of this.fleetPaneIndex.values()) {
-        if (pane.task?.id === taskId) return false;
-      }
-      return true;
+      return !this.verifiedFleetPaneForTask(taskId);
     }
     return false;
   }

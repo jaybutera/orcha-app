@@ -106,6 +106,8 @@ export interface Pane {
   agent_session_id?: string | null;
   /** HTTP runner pane listings use `session_id` for the same agent session identifier. */
   session_id?: string | null;
+  /** Unique live Herdr agent name used for atomic guarded writes. */
+  agent_name?: string | null;
   git_branch?: string | null;
   state?: FleetPaneState;
 }
@@ -163,11 +165,13 @@ export interface PaneRead {
   agent_status: AgentStatus;
   read_at: string;
   text: string;
-  /** Optional fresh occupant identity returned by guarded-I/O hubs. */
+  /** Optional fresh occupant identity returned by guarded-I/O hubs (Phase 2A §3.1). */
   terminal_id?: string;
   provider?: string;
+  has_agent?: boolean;
   agent_session_id?: string | null;
   session_id?: string | null;
+  agent_name?: string | null;
   occupancy_seq?: number;
 }
 
@@ -228,6 +232,7 @@ export interface FleetPane {
   agent_status: AgentStatus;
   agent_session_id?: string | null;
   session_id?: string | null;
+  agent_name?: string | null;
   workspace_binding_id?: number | null;
   workspace_id: string;
   workspace_label: string;
@@ -453,6 +458,38 @@ export interface UpdateProjectRoutingRequest {
   personal_cwd?: string | null;
   routing_note?: string;
   name_locked?: boolean;
+  client_op_id?: string;
+}
+
+export interface LinkWorkspaceResponse {
+  ok: boolean;
+  action: string;
+  workspace: FleetWorkspace;
+  project: { id: number; name: string; status: ProjectStatus };
+  panes_updated: number;
+  alias_added: boolean;
+}
+
+export interface CreateProjectFromWorkspaceResponse {
+  ok: boolean;
+  action: string;
+  project: ProjectDetail & { routing?: FleetRouting };
+  workspace: FleetWorkspace;
+  panes_updated: number;
+  alias_added: boolean;
+}
+
+export interface IgnoreWorkspaceResponse {
+  ok: boolean;
+  action: string;
+  workspace: FleetWorkspace;
+  panes_updated: number;
+}
+
+export interface UpdateProjectRoutingResponse {
+  ok: boolean;
+  project_id: number;
+  routing: FleetRouting;
 }
 
 export interface SyncPaneRecord {

@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   bridge,
+  guardedIoUnsupportedReason,
   isFleetUnsupportedError,
+  isGuardedIoUnsupportedError,
   isOccupantChangedError,
   occupantChangedReason,
   projtrack,
@@ -13,6 +15,7 @@ import {
 import {
   buildPanePreconditions,
   extractOccupantFromPane,
+  extractOccupantFromRead,
   filterAndSortFleetProjects,
   fleetMachineLabel,
   groupProjectPanesByHost,
@@ -506,6 +509,69 @@ describe('Phase 2B guarded pane I/O preconditions', () => {
         err.code === 'occupant_changed' &&
         occupantChangedReason(err) === 'provider changed (claude -> codex)'
       );
+    });
+  });
+
+  it('Audit v2 Section 5/6: handles HTTP 501 guarded_io_unsupported, Phase 2A /read identity fields, and routing client_op_id', async () => {
+    const readOcc = extractOccupantFromRead({
+      pane_id: 'w5:p7',
+      machine: 'local',
+      agent_status: 'idle',
+      terminal_id: 'term_read_1',
+      provider: 'agy',
+      has_agent: true,
+      agent_session_id: 'sess-read-1',
+      agent_name: 'agy-w5-p7',
+      occupancy_seq: 2,
+      read_at: '2026-12-27T18:00:00Z',
+      text: 'ok',
+    });
+    expect(readOcc).toEqual({
+      terminal_id: 'term_read_1',
+      provider: 'agy',
+      agent_session_id: 'sess-read-1',
+      occupancy_seq: 2,
+      has_agent: true,
+      source: 'read',
+    });
+
+    const err501 = new ApiError('HTTP 501: guarded_io_unsupported', 501, 'guarded_io_unsupported', {
+      error: 'guarded_io_unsupported',
+      code: 'guarded_io_unsupported',
+      reason: 'guarded shell commands cannot be atomically enforced',
+    });
+    expect(isGuardedIoUnsupportedError(err501)).toBe(true);
+    expect(guardedIoUnsupportedReason(err501)).toBe(
+      'guarded shell commands cannot be atomically enforced'
+    );
+    expect(isGuardedIoUnsupportedError(new ApiError('HTTP 409', 409))).toBe(false);
+
+    const bodies: Record<string, unknown>[] = [];
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          project_id: 20,
+          routing: { project_kind: 'personal', preferred_machine: 'mini', name_locked: true },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }) as unknown as typeof fetch;
+
+    const settings = { ...DEFAULTS, bridgeUrl: 'http://127.0.0.1:17988', token: 'tok' };
+    const res = await projtrack.updateProjectRouting(settings, 20, {
+      project_kind: 'personal',
+      preferred_machine: 'mini',
+      name_locked: true,
+      client_op_id: 'op-route-1',
+    });
+    expect(res.ok).toBe(true);
+    expect(bodies[0]).toEqual({
+      project_kind: 'personal',
+      preferred_machine: 'mini',
+      name_locked: true,
+      client_op_id: 'op-route-1',
     });
   });
 });

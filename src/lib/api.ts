@@ -7,12 +7,15 @@ import type {
   CreatedPane,
   CreatePaneKind,
   CreateProjectFromWorkspaceRequest,
+  CreateProjectFromWorkspaceResponse,
   CreateProjectRequest,
   FleetQueryOptions,
   FleetResponse,
   HistorySession,
   IgnoreWorkspaceRequest,
+  IgnoreWorkspaceResponse,
   LinkWorkspaceRequest,
+  LinkWorkspaceResponse,
   MachinesResponse,
   Pane,
   PanePreconditions,
@@ -25,6 +28,7 @@ import type {
   TaskDetail,
   TaskStatus,
   UpdateProjectRoutingRequest,
+  UpdateProjectRoutingResponse,
   WorkspacesResponse,
 } from './types';
 import type { Settings } from './settings';
@@ -62,6 +66,26 @@ export function occupantChangedReason(err: unknown): string {
     if (err.message) return err.message;
   }
   return 'This pane changed occupant — your message was not sent.';
+}
+
+/**
+ * True when the hub/runner refuses a guarded write with HTTP 501 `guarded_io_unsupported`
+ * (e.g., guarded shell command, raw `/text`, unnamed agent, or an older runner without
+ * `guarded_pane_io` — Phase 2A contract §3.2).
+ */
+export function isGuardedIoUnsupportedError(err: unknown): boolean {
+  if (!(err instanceof ApiError) || err.status !== 501) return false;
+  return err.code === 'guarded_io_unsupported' || /guarded_io_unsupported|guarded/i.test(err.message);
+}
+
+/** Human-readable explanation for a 501 guarded_io_unsupported refusal. */
+export function guardedIoUnsupportedReason(err: unknown): string {
+  if (err instanceof ApiError) {
+    const reason = err.body?.reason;
+    if (typeof reason === 'string' && reason.trim()) return reason.trim();
+    if (err.message) return err.message;
+  }
+  return 'Guarded writes are not supported for this pane operation; nothing was sent.';
 }
 
 /**
@@ -293,25 +317,30 @@ export const projtrack = {
   },
 
   linkWorkspace: (s: Settings, body: LinkWorkspaceRequest) =>
-    request<unknown>(s.bridgeUrl, '/projtrack/workspaces/link', s, {
+    request<LinkWorkspaceResponse>(s.bridgeUrl, '/projtrack/workspaces/link', s, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
 
   createProjectFromWorkspace: (s: Settings, body: CreateProjectFromWorkspaceRequest) =>
-    request<{ project: ProjectDetail }>(s.bridgeUrl, '/projtrack/workspaces/create-project', s, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
+    request<CreateProjectFromWorkspaceResponse>(
+      s.bridgeUrl,
+      '/projtrack/workspaces/create-project',
+      s,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    ),
 
   ignoreWorkspace: (s: Settings, body: IgnoreWorkspaceRequest) =>
-    request<unknown>(s.bridgeUrl, '/projtrack/workspaces/ignore', s, {
+    request<IgnoreWorkspaceResponse>(s.bridgeUrl, '/projtrack/workspaces/ignore', s, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
 
   rebindWorkspace: (s: Settings, body: RebindWorkspaceRequest) =>
-    request<unknown>(s.bridgeUrl, '/projtrack/workspaces/rebind', s, {
+    request<LinkWorkspaceResponse>(s.bridgeUrl, '/projtrack/workspaces/rebind', s, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -323,10 +352,15 @@ export const projtrack = {
     }),
 
   updateProjectRouting: (s: Settings, projectId: number, body: UpdateProjectRoutingRequest) =>
-    request<unknown>(s.bridgeUrl, `/projtrack/projects/${projectId}/routing`, s, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    }),
+    request<UpdateProjectRoutingResponse>(
+      s.bridgeUrl,
+      `/projtrack/projects/${projectId}/routing`,
+      s,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }
+    ),
 
   historySessions: (s: Settings, projectId: number) =>
     request<{ sessions: HistorySession[] }>(
