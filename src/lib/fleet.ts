@@ -738,6 +738,36 @@ export function resolveConsistentOccupant(
   };
 }
 
+/**
+ * Returns a human-readable reason when a pinned occupant lacks a complete
+ * durable guard identity for guarded pane writes (Audit v3 A2).
+ *
+ * A durable `agent_session_id` is mandatory for guarded writes so a replacement
+ * agent sharing the same `terminal_id` can never receive a message intended for
+ * an earlier occupant.
+ */
+export function occupantGuardIncompleteReason(
+  occupant: PaneOccupant | null | undefined
+): string | null {
+  if (!occupant || !occupant.terminal_id) {
+    return 'Missing live terminal identity — refresh before sending.';
+  }
+  if (!occupant.agent_session_id) {
+    if (occupant.provider === 'shell' || occupant.has_agent === false) {
+      return 'Shell panes lack a durable agent session ID — guarded writes are disabled.';
+    }
+    return 'Missing durable agent session ID — composer is locked until session identity is confirmed.';
+  }
+  return null;
+}
+
+/** True iff the occupant carries both a terminal_id and durable agent_session_id. */
+export function isOccupantGuardComplete(
+  occupant: PaneOccupant | null | undefined
+): boolean {
+  return occupantGuardIncompleteReason(occupant) === null;
+}
+
 /** Convert one coherent `PaneOccupant` into guarded-I/O request preconditions. */
 export function preconditionsForOccupant(
   occupant: PaneOccupant | null | undefined

@@ -130,9 +130,10 @@ beforeEach(() => {
     label: 'Alert audit',
     cwd: '/Users/devesh/development/ict-scanner',
     agent_status: 'idle',
-    terminal_id: 'term_shell_9',
-    provider: 'shell',
-    has_agent: false,
+    terminal_id: 'term_codex_9',
+    provider: 'codex',
+    has_agent: true,
+    agent_session_id: 'sess-bbb',
     occupancy_seq: 3,
   });
   panesMock.mockResolvedValue({ panes: [] });
@@ -210,12 +211,12 @@ describe('Phase 2B Guarded Pane I/O (409 occupant_changed)', () => {
       found: true,
       pane: {
         machine: 'macbook',
-        terminal_id: 'term_shell_9',
+        terminal_id: 'term_codex_9',
         pane_id: 'w2:p1',
-        provider: 'shell',
-        has_agent: false,
+        provider: 'codex',
+        has_agent: true,
         agent_status: 'idle',
-        agent_session_id: null,
+        agent_session_id: 'sess-bbb',
         occupancy_seq: 3,
         state: 'live',
         workspace_id: 'w2',
@@ -226,7 +227,7 @@ describe('Phase 2B Guarded Pane I/O (409 occupant_changed)', () => {
       machine: 'macbook',
       agent_status: 'idle',
       read_at: '2026-12-27T13:01:00Z',
-      text: '$ ',
+      text: '● Codex ready',
     });
     await fireEvent.click(screen.getByRole('button', { name: 'Refresh pane' }));
     await flush();
@@ -237,15 +238,16 @@ describe('Phase 2B Guarded Pane I/O (409 occupant_changed)', () => {
     // Draft written for old Claude occupant is cleared on occupant acceptance!
     expect(refreshedBox.value).toBe('');
 
-    // Next send uses ONLY the newly refreshed occupant preconditions & shell mode (zero leaked sess-aaa!).
-    await fireEvent.input(refreshedBox, { target: { value: 'ls -la' } });
+    // Next send uses ONLY the newly refreshed occupant preconditions (zero leaked sess-aaa!).
+    await fireEvent.input(refreshedBox, { target: { value: 'run checks' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
     await flush();
 
     expect(sendMock).toHaveBeenCalledTimes(2);
-    expect(sendMock).toHaveBeenLastCalledWith(app.settings, 'w2:p1', 'ls -la', true, {
-      expected_terminal_id: 'term_shell_9',
-      expected_provider: 'shell',
+    expect(sendMock).toHaveBeenLastCalledWith(app.settings, 'w2:p1', 'run checks', false, {
+      expected_terminal_id: 'term_codex_9',
+      expected_provider: 'codex',
+      expected_agent_session_id: 'sess-bbb',
       expected_occupancy_seq: 3,
     });
   });
@@ -913,38 +915,281 @@ describe('Astra Audit v2 Regression Tests (B1-B4 & Section 5/6)', () => {
   });
 
   it('v2 Section 6: clearly communicates HTTP 501 guarded_io_unsupported refusals without claiming success', async () => {
-    const shellPane: FleetPane = {
+    const olderRunnerPane: FleetPane = {
       ...LIVE_FLEET_PANE,
-      terminal_id: 'term_shell_1',
-      provider: 'shell',
-      has_agent: false,
-      agent_session_id: null,
+      machine: 'desktop',
+      pane_id: 'w5:p1',
+      bridge_pane_id: 'desktop/w5:p1',
+      terminal_id: 'term_win_1',
+      provider: 'claude',
+      has_agent: true,
+      agent_session_id: 'sess-win-1',
       occupancy_seq: 1,
     };
     sendMock.mockRejectedValueOnce(
       new ApiError('HTTP 501: guarded_io_unsupported', 501, 'guarded_io_unsupported', {
         error: 'guarded_io_unsupported',
         code: 'guarded_io_unsupported',
-        reason: 'guarded shell commands cannot be atomically enforced',
+        reason: 'runner does not support guarded_pane_io',
       })
     );
 
     render(TaskDetail, {
       props: {
-        paneId: 'w2:p1',
-        paneMeta: shellPane,
+        paneId: 'desktop/w5:p1',
+        paneMeta: olderRunnerPane,
         onBack: vi.fn(),
       },
     });
     await flush();
 
     const box = screen.getByRole('textbox') as HTMLTextAreaElement;
-    await fireEvent.input(box, { target: { value: 'pwd' } });
+    await fireEvent.input(box, { target: { value: 'hello' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
     await flush();
 
     const unsupported = screen.getByTestId('guarded-unsupported-banner');
     expect(unsupported.textContent).toContain('Guarded write not supported');
-    expect(unsupported.textContent).toContain('guarded shell commands cannot be atomically enforced');
+    expect(unsupported.textContent).toContain('runner does not support guarded_pane_io');
+  });
+});
+
+describe('Astra Audit v3 Regression Tests (B2 pending Fleet & A2 missing session ID)', () => {
+  it('v3 B2: keeps running task composer locked (read-only) while Fleet is pending/unavailable even when unrelated live occupant exists at historical session_ref, then unlocks cleanly once Fleet verifies w2:p2', async () => {
+    // Fleet is NOT loaded yet (`app.fleet === null`), and initial GET /projtrack/fleet is pending.
+    app.fleet = null;
+    app.fleetLegacyFallback = false;
+    const pendingFleet = deferred<FleetResponse>();
+    fleetMock.mockReturnValueOnce(pendingFleet.promise);
+
+    // Task 55's historical session_ref still points to w2:p1.
+    taskMock.mockResolvedValueOnce({
+      id: 55,
+      project_id: 1,
+      title: 'Scanner audit task',
+      status: 'running',
+      session_ref: 'w2:p1',
+      result_summary: '',
+      created_at: '2026-12-27T10:00:00Z',
+      updated_at: '2026-12-27T12:00:00Z',
+      events: [],
+    });
+
+    // An unrelated live Claude occupant currently occupies recycled w2:p1!
+    app.setPanes([
+      {
+        pane_id: 'w2:p1',
+        machine: 'local',
+        workspace_id: 'w2',
+        label: 'Unrelated Claude',
+        cwd: '/tmp/other',
+        agent_status: 'idle',
+        terminal_id: 'term_other',
+        provider: 'claude',
+        has_agent: true,
+        agent_session_id: 'sess_other',
+        occupancy_seq: 3,
+      },
+    ]);
+    paneMock.mockImplementation(async (_s: unknown, id: string) => {
+      if (id === 'w2:p2') {
+        return {
+          pane_id: 'w2:p2',
+          machine: 'local',
+          workspace_id: 'w2',
+          label: 'Task 55 Pane',
+          cwd: '/Users/devesh/development/ict-scanner',
+          agent_status: 'idle',
+          terminal_id: 'term_task55',
+          provider: 'claude',
+          has_agent: true,
+          agent_session_id: 'sess_task55',
+          occupancy_seq: 4,
+        };
+      }
+      return {
+        pane_id: 'w2:p1',
+        machine: 'local',
+        workspace_id: 'w2',
+        label: 'Unrelated Claude',
+        cwd: '/tmp/other',
+        agent_status: 'idle',
+        terminal_id: 'term_other',
+        provider: 'claude',
+        has_agent: true,
+        agent_session_id: 'sess_other',
+        occupancy_seq: 3,
+      };
+    });
+    readMock.mockImplementation(async (_s: unknown, id: string) => ({
+      pane_id: id,
+      machine: 'local',
+      agent_status: 'idle',
+      read_at: '2026-12-27T18:20:00Z',
+      text: id === 'w2:p2' ? '● Task 55 live output' : '● Unrelated output at w2:p1',
+      terminal_id: id === 'w2:p2' ? 'term_task55' : 'term_other',
+      provider: 'claude',
+      has_agent: true,
+      agent_session_id: id === 'w2:p2' ? 'sess_task55' : 'sess_other',
+      occupancy_seq: id === 'w2:p2' ? 4 : 3,
+    }));
+
+    render(TaskDetail, {
+      props: {
+        taskId: 55,
+        onBack: vi.fn(),
+      },
+    });
+    await flush();
+
+    // While Fleet is pending, composer MUST remain locked in read-only mode!
+    expect(screen.getByTestId('task-unverified-banner')).toBeTruthy();
+    const lockedBox = screen.getByRole('textbox') as HTMLTextAreaElement;
+    expect(lockedBox.disabled).toBe(true);
+
+    // Attempting to type/send produces ZERO bridge.send calls to recycled w2:p1!
+    await fireEvent.input(lockedBox, { target: { value: 'for task 55' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await flush();
+    expect(sendMock).not.toHaveBeenCalled();
+
+    // Now Fleet resolves and positively verifies Task 55 on w2:p2 with durable agent_session_id!
+    pendingFleet.resolve(
+      fleetWith([
+        {
+          ...LIVE_FLEET_PANE,
+          pane_id: 'w2:p1',
+          bridge_pane_id: 'w2:p1',
+          terminal_id: 'term_other',
+          agent_session_id: 'sess_other',
+          occupancy_seq: 3,
+          task: null,
+        },
+        {
+          ...LIVE_FLEET_PANE,
+          pane_id: 'w2:p2',
+          bridge_pane_id: 'w2:p2',
+          terminal_id: 'term_task55',
+          agent_session_id: 'sess_task55',
+          occupancy_seq: 4,
+          task: {
+            id: 55,
+            title: 'Scanner audit task',
+            status: 'running',
+            owns_project_id: 1,
+            placement_mismatch: false,
+          },
+        },
+      ])
+    );
+    await flush();
+
+    // Unverified banner clears, pre-existing draft is wiped, and composer unlocks strictly on w2:p2!
+    expect(screen.queryByTestId('task-unverified-banner')).toBeNull();
+    const verifiedBox = screen.getByRole('textbox') as HTMLTextAreaElement;
+    expect(verifiedBox.disabled).toBe(false);
+    expect(verifiedBox.value).toBe('');
+
+    await fireEvent.input(verifiedBox, { target: { value: 'verified message for task 55' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await flush();
+
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(sendMock).toHaveBeenCalledWith(
+      app.settings,
+      'w2:p2',
+      'verified message for task 55',
+      false,
+      {
+        expected_terminal_id: 'term_task55',
+        expected_provider: 'claude',
+        expected_agent_session_id: 'sess_task55',
+        expected_occupancy_seq: 4,
+      }
+    );
+  });
+
+  it('v3 A2 (mobile): fails closed when agent_session_id is null/missing (composer locked, zero bridge.send calls) until durable session ID is confirmed', async () => {
+    const noSessionPane: FleetPane = {
+      ...LIVE_FLEET_PANE,
+      terminal_id: 'term_A',
+      provider: 'claude',
+      has_agent: true,
+      agent_session_id: null,
+      occupancy_seq: 1,
+    };
+
+    render(TaskDetail, {
+      props: {
+        paneId: 'w2:p1',
+        paneMeta: noSessionPane,
+        onBack: vi.fn(),
+      },
+    });
+    await flush();
+
+    // Missing durable agent_session_id MUST keep composer locked with clear explanation!
+    const banner = screen.getByTestId('incomplete-guard-banner');
+    expect(banner.textContent).toContain('Missing durable agent session ID');
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement;
+    expect(box.disabled).toBe(true);
+
+    // Zero guarded sends may fire without expected_agent_session_id.
+    await fireEvent.input(box, { target: { value: 'must not send' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await flush();
+    expect(sendMock).not.toHaveBeenCalled();
+
+    // Once live refresh confirms durable agent_session_id on term_A, composer unlocks!
+    paneMock.mockResolvedValueOnce({
+      pane_id: 'w2:p1',
+      machine: 'local',
+      workspace_id: 'w2',
+      label: 'Alert audit',
+      cwd: '/Users/devesh/development/ict-scanner',
+      agent_status: 'idle',
+      terminal_id: 'term_A',
+      provider: 'claude',
+      has_agent: true,
+      agent_session_id: 'sess_durable_1',
+      occupancy_seq: 1,
+    });
+    panesMock.mockResolvedValueOnce({ panes: [] });
+    syncPaneMock.mockResolvedValueOnce({ found: false, pane: null });
+    fleetMock.mockResolvedValueOnce(
+      fleetWith([{ ...noSessionPane, agent_session_id: 'sess_durable_1' }])
+    );
+    readMock.mockResolvedValueOnce({
+      pane_id: 'w2:p1',
+      machine: 'local',
+      agent_status: 'idle',
+      read_at: '2026-12-27T18:22:00Z',
+      text: '● Durable session active',
+      terminal_id: 'term_A',
+      provider: 'claude',
+      has_agent: true,
+      agent_session_id: 'sess_durable_1',
+      occupancy_seq: 1,
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh pane' }));
+    await flush();
+
+    expect(screen.queryByTestId('incomplete-guard-banner')).toBeNull();
+    const unlockedBox = screen.getByRole('textbox') as HTMLTextAreaElement;
+    expect(unlockedBox.disabled).toBe(false);
+    expect(unlockedBox.value).toBe('');
+
+    await fireEvent.input(unlockedBox, { target: { value: 'safe guarded message' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await flush();
+
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(sendMock).toHaveBeenCalledWith(app.settings, 'w2:p1', 'safe guarded message', false, {
+      expected_terminal_id: 'term_A',
+      expected_provider: 'claude',
+      expected_agent_session_id: 'sess_durable_1',
+      expected_occupancy_seq: 1,
+    });
   });
 });

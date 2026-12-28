@@ -20,7 +20,9 @@ import {
   fleetMachineLabel,
   groupProjectPanesByHost,
   isMachineOffline,
+  isOccupantGuardComplete,
   occupantChanged,
+  occupantGuardIncompleteReason,
   offlineSinceLabel,
   projectLiveStats,
   projectRoutingBadge,
@@ -573,5 +575,106 @@ describe('Phase 2B guarded pane I/O preconditions', () => {
       name_locked: true,
       client_op_id: 'op-route-1',
     });
+  });
+
+  it('Audit v3 A2 & Section 5: rejects incomplete guards without durable agent_session_id and types PATCH/addNote/create-project responses accurately', async () => {
+    expect(
+      isOccupantGuardComplete({
+        terminal_id: 'term_1',
+        provider: 'claude',
+        agent_session_id: null,
+        occupancy_seq: 1,
+        source: 'fleet',
+      })
+    ).toBe(false);
+    expect(
+      occupantGuardIncompleteReason({
+        terminal_id: 'term_1',
+        provider: 'claude',
+        agent_session_id: null,
+        occupancy_seq: 1,
+        source: 'fleet',
+      })
+    ).toContain('Missing durable agent session ID');
+
+    expect(
+      isOccupantGuardComplete({
+        terminal_id: 'term_1',
+        provider: 'claude',
+        agent_session_id: 'sess-123',
+        occupancy_seq: 1,
+        source: 'fleet',
+      })
+    ).toBe(true);
+
+    // Verify response types match exact backend payloads (no phantom tasks/events/timestamps).
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/workspaces/create-project')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            action: 'create_project',
+            project: {
+              id: 24,
+              name: 'Home Lab Sensors',
+              description: '',
+              status: 'active',
+              routing: { project_kind: 'personal', preferred_machine: 'mini', name_locked: true },
+            },
+            workspace: {
+              binding_id: 25,
+              machine: 'mini',
+              workspace_id: 'w9',
+              generation: 1,
+              role: 'project',
+              project_id: 24,
+              label: 'Home Lab Sensors',
+              tab_count: 1,
+              pane_count: 1,
+              state: 'live',
+              panes: [],
+            },
+            panes_updated: 1,
+            alias_added: true,
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/events')) {
+        return new Response(
+          JSON.stringify({ id: 9, task_id: 55, note: 'checked', created_at: '2026-12-27T18:20:00Z' }),
+          { status: 201, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          id: 55,
+          project_id: 1,
+          title: 't',
+          status: 'done',
+          session_ref: '',
+          result_summary: '',
+          created_at: '2026-12-27T10:00:00Z',
+          updated_at: '2026-12-27T18:20:00Z',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }) as unknown as typeof fetch;
+
+    const settings = { ...DEFAULTS, bridgeUrl: 'http://127.0.0.1:17988', token: 'tok' };
+    const created = await projtrack.createProjectFromWorkspace(settings, {
+      binding_id: 25,
+      name: 'Home Lab Sensors',
+    });
+    expect(created.project.id).toBe(24);
+    expect(created.project.routing?.project_kind).toBe('personal');
+
+    const note = await projtrack.addNote(settings, 55, 'checked');
+    expect(note.note).toBe('checked');
+    expect(note.task_id).toBe(55);
+
+    const updatedTask = await projtrack.setTaskStatus(settings, 55, 'done');
+    expect(updatedTask.status).toBe('done');
   });
 });

@@ -56,7 +56,8 @@ export interface Summary {
   projects: SummaryProject[];
 }
 
-export interface ProjectDetail {
+/** Base project row returned by POST /projects and PATCH /projects/:id (no `tasks` array). */
+export interface Project {
   id: number;
   name: string;
   description: string;
@@ -65,6 +66,9 @@ export interface ProjectDetail {
   updated_at: string;
   /** See SummaryProject.last_activity. */
   last_activity?: string;
+}
+
+export interface ProjectDetail extends Project {
   tasks: Task[];
 }
 
@@ -470,10 +474,19 @@ export interface LinkWorkspaceResponse {
   alias_added: boolean;
 }
 
+/** Project summary returned by POST /workspaces/create-project (Phase 2A §2.2). */
+export interface CreatedWorkspaceProject {
+  id: number;
+  name: string;
+  description: string;
+  status: ProjectStatus;
+  routing?: FleetRouting;
+}
+
 export interface CreateProjectFromWorkspaceResponse {
   ok: boolean;
   action: string;
-  project: ProjectDetail & { routing?: FleetRouting };
+  project: CreatedWorkspaceProject;
   workspace: FleetWorkspace;
   panes_updated: number;
   alias_added: boolean;

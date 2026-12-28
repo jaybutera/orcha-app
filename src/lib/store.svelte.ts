@@ -180,6 +180,16 @@ class AppStore {
   }
 
   /**
+   * True when `taskId` has a positively verified live pane binding in Fleet
+   * (non-ignored workspace) matching `paneId` (Audit v3 B2).
+   */
+  hasVerifiedTaskPane(taskId: number | undefined, paneId?: string): boolean {
+    const verified = this.verifiedFleetPaneForTask(taskId);
+    if (!verified) return false;
+    return paneId === undefined || verified.bridge_pane_id === paneId;
+  }
+
+  /**
    * True when Fleet explicitly classifies `taskId` as an unlinked running task
    * (`no_verified_live_pane`), OR when Fleet is active and has no verified live
    * pane linked to that running task (Audit B2).

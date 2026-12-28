@@ -20,12 +20,15 @@ import type {
   Pane,
   PanePreconditions,
   PaneRead,
+  Project,
   ProjectDetail,
   ProjectStatus,
   RebindWorkspaceRequest,
   Summary,
   SyncPaneResponse,
+  Task,
   TaskDetail,
+  TaskEvent,
   TaskStatus,
   UpdateProjectRoutingRequest,
   UpdateProjectRoutingResponse,
@@ -346,7 +349,7 @@ export const projtrack = {
     }),
 
   createProject: (s: Settings, body: CreateProjectRequest) =>
-    request<ProjectDetail>(s.bridgeUrl, '/projtrack/projects', s, {
+    request<Project>(s.bridgeUrl, '/projtrack/projects', s, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -379,19 +382,19 @@ export const projtrack = {
     request<TaskDetail>(s.bridgeUrl, `/projtrack/tasks/${id}`, s),
 
   setProjectStatus: (s: Settings, id: number, status: ProjectStatus) =>
-    request<ProjectDetail>(s.bridgeUrl, `/projtrack/projects/${id}`, s, {
+    request<Project>(s.bridgeUrl, `/projtrack/projects/${id}`, s, {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     }),
 
   setTaskStatus: (s: Settings, id: number, status: TaskStatus) =>
-    request<TaskDetail>(s.bridgeUrl, `/projtrack/tasks/${id}`, s, {
+    request<Task>(s.bridgeUrl, `/projtrack/tasks/${id}`, s, {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     }),
 
   addNote: (s: Settings, taskId: number, note: string) =>
-    request<unknown>(s.bridgeUrl, `/projtrack/tasks/${taskId}/events`, s, {
+    request<TaskEvent>(s.bridgeUrl, `/projtrack/tasks/${taskId}/events`, s, {
       method: 'POST',
       body: JSON.stringify({ note }),
     }),

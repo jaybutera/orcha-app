@@ -24,6 +24,7 @@
     apiFailureText,
     bridge,
     guardedIoUnsupportedReason,
+    isFleetUnsupportedError,
     isGuardedIoUnsupportedError,
     isOccupantChangedError,
     occupantChangedReason,
@@ -37,8 +38,10 @@
     extractOccupantFromRead,
     extractOccupantFromSyncPane,
     fleetMachineLabel,
+    isOccupantGuardComplete,
     isPaneOffline,
     occupantChanged,
+    occupantGuardIncompleteReason,
     preconditionsForOccupant,
     resolveConsistentOccupant,
     type PaneOccupant,
@@ -157,6 +160,8 @@
   let paneProbeLegacy = $state(false);
   /** Set when a guarded write returns HTTP 501 `guarded_io_unsupported` (Phase 2A §3.2). */
   let guardedUnsupportedNote = $state<string | null>(null);
+  /** True while verifying a task's destination pane via GET /projtrack/fleet (Audit v3 B2). */
+  let verifyingTaskFleet = $state(false);
   let destroyed = false;
 
   /** Locally echoed sends, shown at 60% until the pane read contains them or 5s
@@ -705,13 +710,40 @@
   }
 
   /**
-   * Synchronous pre-flight guard check right before any send/keys/text call (Audit v2 B1/B2/B4).
-   * Prevents cold-start unguarded sends, draft retargeting, or mismatched task destinations.
+   * Refresh Fleet to positively verify a running task's live pane binding while
+   * Fleet is pending or recovering from an outage (Audit v3 B2).
+   */
+  async function verifyTaskFleet(): Promise<void> {
+    if (sessionOnly || app.fleetLegacyFallback || typeof projtrack.fleet !== 'function') return;
+    if (verifyingTaskFleet) return;
+    verifyingTaskFleet = true;
+    try {
+      const next = await projtrack.fleet(app.settings);
+      if (destroyed) return;
+      app.setFleet(next);
+    } catch (e) {
+      if (destroyed) return;
+      if (isFleetUnsupportedError(e)) {
+        app.fleetLegacyFallback = true;
+      }
+    } finally {
+      verifyingTaskFleet = false;
+    }
+  }
+
+  /**
+   * Synchronous pre-flight guard check right before any send/keys/text call (Audit v3 A2/B1/B2/B4).
+   * Prevents cold-start unguarded sends, draft retargeting, unverified task destinations,
+   * and incomplete guards lacking a durable `agent_session_id`.
    */
   function preflightGuardCheck(): boolean {
     if (taskIsUnlinked || refPending || offlineLocked || occupantConflict) return false;
-    // B2 defense-in-depth: when Fleet is active for a running task, require the
-    // destination to match the task's exact verified Fleet pane.
+    // B2 (v3): Require positive task-to-pane verification before enabling or executing
+    // any write for a running task — including while Fleet is pending or unavailable.
+    if (taskDestinationUnverified) {
+      app.showToast('Task pane binding not verified yet — nothing sent', 'alert');
+      return false;
+    }
     if (!sessionOnly && app.fleet && !app.fleetLegacyFallback && task?.status === 'running') {
       if (!verifiedTaskPane || bridgePaneId !== verifiedTaskPane.bridge_pane_id) {
         app.showToast('No verified live pane for this task — nothing sent', 'alert');
@@ -723,6 +755,11 @@
     if (identityUnverified) {
       identityError = 'Pane occupant identity is not verified yet — refresh before sending.';
       app.showToast('Verifying pane identity — nothing sent', 'alert');
+      return false;
+    }
+    // A2 (v3 mobile half): Fail closed when durable `agent_session_id` is missing/null.
+    if (pinnedOccupant && !isOccupantGuardComplete(pinnedOccupant)) {
+      app.showToast('Missing durable agent session ID — nothing sent', 'alert');
       return false;
     }
     if (pinnedOccupant) {
@@ -944,8 +981,17 @@
       }
     }
     void loadTask().then(() => {
-      if (taskIsUnlinked) return;
+      if (destroyed || taskIsUnlinked) return;
       void checkSession();
+      if (
+        !sessionOnly &&
+        task?.status === 'running' &&
+        !hasVerifiedTaskBinding &&
+        !app.fleet &&
+        !app.fleetLegacyFallback
+      ) {
+        void verifyTaskFleet();
+      }
       if (
         !sessionOnly &&
         task?.status === 'running' &&
@@ -1024,6 +1070,33 @@
     }
   });
 
+  // When Fleet arrives and resolves a task's verified destination onto a different
+  // pane (e.g. historical `w2:p1` -> verified `w2:p2`), reset stale pane identity
+  // & transcript cleanly so the composer only ever binds to the verified pane (Audit v3 B2).
+  let lastActivePaneId = '';
+  $effect(() => {
+    const nextPane = bridgePaneId;
+    if (!nextPane) return;
+    if (lastActivePaneId && nextPane !== lastActivePaneId) {
+      pinnedOccupant = null;
+      lastReadMeta = null;
+      freshPaneMeta = null;
+      syncPaneMeta = null;
+      paneText = '';
+      paneAnswered = false;
+      paneGone = false;
+      occupantConflict = null;
+      identityError = null;
+      guardedUnsupportedNote = null;
+      draftEpoch += 1;
+      if (!taskIsUnlinked && !refPending && !offlineLocked) {
+        void readPane();
+        if (!app.fleetLegacyFallback) void fetchPaneIdentity(nextPane);
+      }
+    }
+    lastActivePaneId = nextPane;
+  });
+
   /**
    * What the history line calls this task, and which vocabulary says it.
    *
@@ -1076,6 +1149,7 @@
    */
   const legacyConfirmed = $derived(
     !guardedMode &&
+      !verifyingTaskFleet &&
       (app.fleetLegacyFallback ||
         (paneAnswered &&
           !lastReadMeta?.terminal_id &&
@@ -1084,8 +1158,42 @@
   );
   const identityUnverified = $derived(!pinnedOccupant && !legacyConfirmed);
 
+  /**
+   * B2 (v3): Positive task-to-pane verification is required before enabling a
+   * running task's composer — INCLUDING while Fleet is pending or unavailable.
+   * Never allow writing to a historical `session_ref` solely because live pane
+   * metadata exists at that recycled address.
+   */
+  const hasVerifiedTaskBinding = $derived(
+    sessionOnly ||
+      app.hasVerifiedTaskPane(taskId, bridgePaneId) ||
+      (paneMeta?.task?.id === taskId &&
+        Boolean(bridgePaneId) &&
+        bridgePaneId === (paneMeta?.bridge_pane_id || paneMeta?.pane_id))
+  );
+  const taskDestinationUnverified = $derived(
+    !sessionOnly &&
+      !hasVerifiedTaskBinding &&
+      !legacyConfirmed &&
+      (task?.status === 'running' || forceLive)
+  );
+
+  /**
+   * A2 (v3 mobile half): Fail closed whenever a guarded occupant lacks a durable
+   * `agent_session_id` (null/empty/missing), matching Phase 2A's fail-closed rule.
+   */
+  const guardIncompleteReason = $derived(
+    pinnedOccupant ? occupantGuardIncompleteReason(pinnedOccupant) : null
+  );
+
   const composerDisabled = $derived(
-    paneReallyGone || refPending || offlineLocked || !!occupantConflict || identityUnverified
+    paneReallyGone ||
+      refPending ||
+      offlineLocked ||
+      !!occupantConflict ||
+      identityUnverified ||
+      taskDestinationUnverified ||
+      Boolean(guardIncompleteReason)
   );
   const composerPlaceholder = $derived(
     occupantConflict
@@ -1096,13 +1204,19 @@
           ? isShellPane
             ? 'Run shell command…'
             : 'Message this session…'
-          : identityUnverified
-            ? identityLoading || !paneAnswered
-              ? 'Verifying pane identity…'
-              : 'Pane identity unverified — refresh to send'
-            : isShellPane
-              ? 'Run shell command…'
-              : 'Message this session…'
+          : taskDestinationUnverified
+            ? verifyingTaskFleet
+              ? 'Verifying task pane binding…'
+              : 'Read-only — task pane unverified'
+            : identityUnverified
+              ? identityLoading || !paneAnswered
+                ? 'Verifying pane identity…'
+                : 'Pane identity unverified — refresh to send'
+              : guardIncompleteReason
+                ? 'Session identity required to send'
+                : isShellPane
+                  ? 'Run shell command…'
+                  : 'Message this session…'
   );
 </script>
 
@@ -1267,6 +1381,23 @@
           {refreshingConflict ? 'Refreshing…' : 'Refresh pane'}
         </button>
       </div>
+    {:else if taskDestinationUnverified}
+      <div class="conflict-banner" role="alert" data-testid="task-unverified-banner">
+        <div class="conflict-text">
+          <strong>Read-only — task pane unverified</strong>
+          <span>
+            Waiting for Fleet to verify which live pane belongs to this task before enabling sends.
+          </span>
+        </div>
+        <button
+          type="button"
+          class="conflict-refresh"
+          disabled={verifyingTaskFleet}
+          onclick={() => void verifyTaskFleet()}
+        >
+          {verifyingTaskFleet ? 'Verifying…' : 'Verify pane'}
+        </button>
+      </div>
     {:else if identityError && identityUnverified}
       <div class="conflict-banner" role="alert" data-testid="identity-unverified-banner">
         <div class="conflict-text">
@@ -1280,6 +1411,21 @@
           onclick={() => void refreshAfterConflict()}
         >
           {refreshingConflict || identityLoading ? 'Refreshing…' : 'Refresh pane'}
+        </button>
+      </div>
+    {:else if guardIncompleteReason}
+      <div class="conflict-banner" role="alert" data-testid="incomplete-guard-banner">
+        <div class="conflict-text">
+          <strong>Session identity required</strong>
+          <span>{guardIncompleteReason}</span>
+        </div>
+        <button
+          type="button"
+          class="conflict-refresh"
+          disabled={refreshingConflict}
+          onclick={() => void refreshAfterConflict()}
+        >
+          {refreshingConflict ? 'Refreshing…' : 'Refresh pane'}
         </button>
       </div>
     {/if}
