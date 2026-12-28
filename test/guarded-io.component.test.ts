@@ -1193,3 +1193,88 @@ describe('Astra Audit v3 Regression Tests (B2 pending Fleet & A2 missing session
     });
   });
 });
+
+describe('Astra Audit v4 Regression Tests (Blocking Bug B — no legacyConfirmed bypass across all Fleet states)', () => {
+  const FLEET_STATES = [
+    { name: 'Pending', setup: () => fleetMock.mockReturnValueOnce(deferred<FleetResponse>().promise) },
+    {
+      name: 'HTTP 503',
+      setup: () => fleetMock.mockRejectedValueOnce(new ApiError('HTTP 503: fleet unavailable', 503)),
+    },
+    {
+      name: 'HTTP 404',
+      setup: () => fleetMock.mockRejectedValueOnce(new ApiError('HTTP 404: not found', 404)),
+    },
+    {
+      name: 'HTTP 501',
+      setup: () => fleetMock.mockRejectedValueOnce(new ApiError('HTTP 501: not implemented', 501)),
+    },
+  ] as const;
+
+  for (const state of FLEET_STATES) {
+    it(`v4 Bug B (${state.name}): keeps TaskDetail composer strictly locked with 0 send/keys/text calls when historical session_ref points to an occupant lacking terminal_id and agent_session_id`, async () => {
+      app.fleet = null;
+      app.fleetLegacyFallback = false;
+      state.setup();
+
+      // Task 55 has historical session_ref = w2:p1.
+      taskMock.mockResolvedValueOnce({
+        id: 55,
+        project_id: 1,
+        title: 'Scanner audit task',
+        status: 'running',
+        session_ref: 'w2:p1',
+        result_summary: '',
+        created_at: '2026-12-27T10:00:00Z',
+        updated_at: '2026-12-27T12:00:00Z',
+        events: [],
+      });
+
+      // Unrelated occupant at w2:p1 whose metadata lacks BOTH terminal_id and agent_session_id.
+      const legacyShapedPane: Pane = {
+        pane_id: 'w2:p1',
+        machine: 'local',
+        workspace_id: 'w2',
+        label: 'Unrelated legacy occupant',
+        cwd: '/tmp/unrelated',
+        agent_status: 'idle',
+        provider: 'claude',
+        has_agent: true,
+      };
+      app.setPanes([legacyShapedPane]);
+      app.panesKnown = true;
+      paneMock.mockResolvedValueOnce(legacyShapedPane);
+      readMock.mockResolvedValueOnce({
+        pane_id: 'w2:p1',
+        machine: 'local',
+        agent_status: 'idle',
+        read_at: '2026-12-27T20:00:00Z',
+        text: '● Unrelated occupant output without terminal/session IDs',
+      });
+
+      render(TaskDetail, {
+        props: {
+          taskId: 55,
+          onBack: vi.fn(),
+        },
+      });
+      await flush();
+
+      // Must stay strictly read-only with clear status banner — NEVER unlocked by legacyConfirmed!
+      expect(screen.getByTestId('task-unverified-banner')).toBeTruthy();
+      const box = screen.getByRole('textbox') as HTMLTextAreaElement;
+      expect(box.disabled).toBe(true);
+
+      // Attempting text send, quick key Enter, and dialog digit 1 MUST all produce 0 bridge calls.
+      await fireEvent.input(box, { target: { value: 'for task 55' } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+      await fireEvent.click(screen.getByRole('button', { name: 'Enter' }));
+      await fireEvent.click(screen.getByRole('button', { name: '1' }));
+      await flush();
+
+      expect(sendMock).not.toHaveBeenCalled();
+      expect(keysMock).not.toHaveBeenCalled();
+      expect(textMock).not.toHaveBeenCalled();
+    });
+  }
+});

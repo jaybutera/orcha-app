@@ -156,12 +156,12 @@
   /** Set while verifying initial occupant identity on cold start / guarded hubs (Audit B1/B4). */
   let identityLoading = $state(false);
   let identityError = $state<string | null>(null);
-  /** Positively set ONLY after live `/panes/:id` proves a legacy hub without `terminal_id`. */
-  let paneProbeLegacy = $state(false);
   /** Set when a guarded write returns HTTP 501 `guarded_io_unsupported` (Phase 2A §3.2). */
   let guardedUnsupportedNote = $state<string | null>(null);
   /** True while verifying a task's destination pane via GET /projtrack/fleet (Audit v3 B2). */
   let verifyingTaskFleet = $state(false);
+  /** Human-readable status when Fleet verification fails or is unavailable (Audit v4 Bug B). */
+  let taskFleetStatus = $state<string | null>(null);
   let destroyed = false;
 
   /** Locally echoed sends, shown at 60% until the pane read contains them or 5s
@@ -532,11 +532,6 @@
 
   const currentPane = $derived(bridgePaneId ? app.paneIndex.get(bridgePaneId) : undefined);
 
-  /** True when the hub supports guarded pane I/O and sends MUST carry verified occupant guards. */
-  const guardedMode = $derived(
-    app.guardedIoActive || Boolean(paneMeta) || Boolean(pinnedOccupant)
-  );
-
   // Coherent occupant observations from each live source (never blended across different occupants).
   const initialMetaOccupant = $derived(extractOccupantFromFleetPane(paneMeta));
   const observedReadOccupant = $derived(extractOccupantFromRead(lastReadMeta));
@@ -629,7 +624,8 @@
 
   /**
    * Actively fetch live occupant identity on cold start, newly opened tabs, and
-   * deep links before enabling writes (Audit v2 B1 & B4).
+   * deep links before enabling writes (Audit v4 Bug B & B1/B4).
+   * Never unlocks unguarded writes when durable identity is missing.
    */
   async function fetchPaneIdentity(paneIdValue: string): Promise<void> {
     if (!paneIdValue || taskIsUnlinked || refPending || offlineLocked) return;
@@ -644,23 +640,10 @@
           freshPaneMeta = p;
           if (extractOccupantFromPane(p, 'pane')) {
             gotAny = true;
-            paneProbeLegacy = false;
-          } else if (!guardedMode) {
-            // Live `/panes/:id` answered 200 without `terminal_id` on a non-guarded hub.
-            paneProbeLegacy = true;
           }
-        } catch (err) {
+        } catch {
           if (destroyed) return;
-          if (
-            !guardedMode &&
-            err instanceof ApiError &&
-            (err.status === 404 || err.status === 501)
-          ) {
-            paneProbeLegacy = true;
-          }
         }
-      } else if (!guardedMode) {
-        paneProbeLegacy = true;
       }
       if (!app.fleetLegacyFallback && typeof projtrack.syncPane === 'function') {
         try {
@@ -671,7 +654,6 @@
             syncPaneMeta = res.pane;
             if (extractOccupantFromSyncPane(res.pane)) {
               gotAny = true;
-              paneProbeLegacy = false;
             }
           }
         } catch {
@@ -679,8 +661,9 @@
         }
       }
       if (destroyed) return;
-      if (guardedMode && !pinnedOccupant && !gotAny && !liveObservations().length) {
-        identityError = 'Could not verify pane occupant identity — refresh before sending.';
+      if (!pinnedOccupant && !gotAny && !liveObservations().length) {
+        identityError =
+          'Durable terminal and session identity could not be verified — composer is locked in read-only mode.';
       }
     } finally {
       identityLoading = false;
@@ -711,12 +694,15 @@
 
   /**
    * Refresh Fleet to positively verify a running task's live pane binding while
-   * Fleet is pending or recovering from an outage (Audit v3 B2).
+   * Fleet is pending or recovering from an outage (Audit v3 B2 / v4 Bug B).
+   * Even on 404/501/503, task-based writes remain strictly read-only without
+   * positive Fleet verification.
    */
   async function verifyTaskFleet(): Promise<void> {
-    if (sessionOnly || app.fleetLegacyFallback || typeof projtrack.fleet !== 'function') return;
+    if (sessionOnly || typeof projtrack.fleet !== 'function') return;
     if (verifyingTaskFleet) return;
     verifyingTaskFleet = true;
+    taskFleetStatus = null;
     try {
       const next = await projtrack.fleet(app.settings);
       if (destroyed) return;
@@ -725,6 +711,11 @@
       if (destroyed) return;
       if (isFleetUnsupportedError(e)) {
         app.fleetLegacyFallback = true;
+        taskFleetStatus =
+          'This hub does not expose Fleet verification — task composer stays read-only to prevent writing to a recycled pane.';
+      } else {
+        taskFleetStatus =
+          'Fleet is currently unavailable — task composer stays read-only until the task pane binding is verified.';
       }
     } finally {
       verifyingTaskFleet = false;
@@ -732,44 +723,33 @@
   }
 
   /**
-   * Synchronous pre-flight guard check right before any send/keys/text call (Audit v3 A2/B1/B2/B4).
-   * Prevents cold-start unguarded sends, draft retargeting, unverified task destinations,
-   * and incomplete guards lacking a durable `agent_session_id`.
+   * Synchronous pre-flight guard check right before any send/keys/text call (Audit v4 Bug B).
+   * Strictly requires BOTH positive task-to-pane verification (for task routes) AND
+   * durable occupant identity (`terminal_id` + non-empty `agent_session_id`).
+   * Zero unguarded or unverified writes are ever permitted from TaskDetail.
    */
   function preflightGuardCheck(): boolean {
     if (taskIsUnlinked || refPending || offlineLocked || occupantConflict) return false;
-    // B2 (v3): Require positive task-to-pane verification before enabling or executing
-    // any write for a running task — including while Fleet is pending or unavailable.
-    if (taskDestinationUnverified) {
-      app.showToast('Task pane binding not verified yet — nothing sent', 'alert');
+    // B2 (v4): ALL task-based writes require positive task-to-pane verification —
+    // including during Fleet outages (503/501/network) and legacy 404 fallback.
+    if (!sessionOnly && (!hasVerifiedTaskBinding || taskDestinationUnverified)) {
+      app.showToast('Task pane binding not verified — read-only mode', 'alert');
       return false;
     }
-    if (!sessionOnly && app.fleet && !app.fleetLegacyFallback && task?.status === 'running') {
-      if (!verifiedTaskPane || bridgePaneId !== verifiedTaskPane.bridge_pane_id) {
-        app.showToast('No verified live pane for this task — nothing sent', 'alert');
+    // A2 + B1/B4 (v4): ALL TaskDetail writes require a pinned durable occupant
+    // carrying both `terminal_id` and non-empty `agent_session_id`.
+    if (identityUnverified || !pinnedOccupant || !isOccupantGuardComplete(pinnedOccupant)) {
+      identityError =
+        'Durable terminal and session identity is required before sending — nothing sent.';
+      app.showToast('Durable occupant identity required — nothing sent', 'alert');
+      return false;
+    }
+    for (const o of liveObservations()) {
+      const diff = occupantChanged(pinnedOccupant, o);
+      if (diff) {
+        occupantConflict = diff;
+        app.showToast('Pane occupant changed — refresh before sending', 'alert');
         return false;
-      }
-    }
-    // B1/B4 cold-start defense: never allow unguarded sends until either a verified
-    // occupant is pinned OR legacy compatibility has been positively established.
-    if (identityUnverified) {
-      identityError = 'Pane occupant identity is not verified yet — refresh before sending.';
-      app.showToast('Verifying pane identity — nothing sent', 'alert');
-      return false;
-    }
-    // A2 (v3 mobile half): Fail closed when durable `agent_session_id` is missing/null.
-    if (pinnedOccupant && !isOccupantGuardComplete(pinnedOccupant)) {
-      app.showToast('Missing durable agent session ID — nothing sent', 'alert');
-      return false;
-    }
-    if (pinnedOccupant) {
-      for (const o of liveObservations()) {
-        const diff = occupantChanged(pinnedOccupant, o);
-        if (diff) {
-          occupantConflict = diff;
-          app.showToast('Pane occupant changed — refresh before sending', 'alert');
-          return false;
-        }
       }
     }
     return true;
@@ -897,14 +877,10 @@
   async function sendText(text: string): Promise<boolean> {
     const paneIdValue = bridgePaneId;
     if (!paneIdValue) return false;
-    if (!preflightGuardCheck()) return false;
+    if (!preflightGuardCheck() || !preconditions) return false;
     pending = [...pending, { text, at: Date.now() }];
     try {
-      if (preconditions) {
-        await bridge.send(app.settings, paneIdValue, text, isShellPane, preconditions);
-      } else {
-        await bridge.send(app.settings, paneIdValue, text, isShellPane);
-      }
+      await bridge.send(app.settings, paneIdValue, text, isShellPane, preconditions);
       app.showToast('Sent');
       await readPane();
       return true;
@@ -916,13 +892,9 @@
   async function sendKey(key: string) {
     const paneIdValue = bridgePaneId;
     if (!paneIdValue) return;
-    if (!preflightGuardCheck()) return;
+    if (!preflightGuardCheck() || !preconditions) return;
     try {
-      if (preconditions) {
-        await bridge.keys(app.settings, paneIdValue, [key], preconditions);
-      } else {
-        await bridge.keys(app.settings, paneIdValue, [key]);
-      }
+      await bridge.keys(app.settings, paneIdValue, [key], preconditions);
       app.showToast('Sent');
       setTimeout(() => void readPane(), 250);
     } catch (e) {
@@ -933,13 +905,9 @@
   async function sendDigit(digit: string) {
     const paneIdValue = bridgePaneId;
     if (!paneIdValue) return;
-    if (!preflightGuardCheck()) return;
+    if (!preflightGuardCheck() || !preconditions) return;
     try {
-      if (preconditions) {
-        await bridge.text(app.settings, paneIdValue, digit, preconditions);
-      } else {
-        await bridge.text(app.settings, paneIdValue, digit);
-      }
+      await bridge.text(app.settings, paneIdValue, digit, preconditions);
       setTimeout(() => void readPane(), 250);
     } catch (e) {
       handleSendError(e);
@@ -976,7 +944,7 @@
     // always run identity verification on cold start unless legacy fallback is already confirmed.
     if (sessionOnly && !fleetOffline && !fleetMachineOffline) {
       void readPane();
-      if (!pinnedOccupant && !app.fleetLegacyFallback && bridgePaneId) {
+      if (!pinnedOccupant && bridgePaneId) {
         void fetchPaneIdentity(bridgePaneId);
       }
     }
@@ -987,8 +955,7 @@
         !sessionOnly &&
         task?.status === 'running' &&
         !hasVerifiedTaskBinding &&
-        !app.fleet &&
-        !app.fleetLegacyFallback
+        !app.fleet
       ) {
         void verifyTaskFleet();
       }
@@ -1000,7 +967,7 @@
         !fleetMachineOffline
       ) {
         void readPane();
-        if (!pinnedOccupant && !app.fleetLegacyFallback && bridgePaneId) {
+        if (!pinnedOccupant && bridgePaneId) {
           void fetchPaneIdentity(bridgePaneId);
         }
       }
@@ -1144,26 +1111,14 @@
   });
 
   /**
-   * Default to LOCKED on cold start until either occupant identity resolves OR
-   * legacy compatibility has been positively established (Audit v2 B1 & B4).
+   * Strict fail-closed identity & destination gates (Audit v4 Bug B):
+   * - NO `legacyConfirmed` exemption may ever unlock unguarded or unverified writes.
+   * - Every TaskDetail write requires a pinned durable occupant (`terminal_id` +
+   *   non-empty `agent_session_id`), and every task-based write additionally
+   *   requires positive Fleet/explicit task-to-pane verification.
    */
-  const legacyConfirmed = $derived(
-    !guardedMode &&
-      !verifyingTaskFleet &&
-      (app.fleetLegacyFallback ||
-        (paneAnswered &&
-          !lastReadMeta?.terminal_id &&
-          (!currentPane || !currentPane.terminal_id) &&
-          paneProbeLegacy))
-  );
-  const identityUnverified = $derived(!pinnedOccupant && !legacyConfirmed);
+  const identityUnverified = $derived(!pinnedOccupant);
 
-  /**
-   * B2 (v3): Positive task-to-pane verification is required before enabling a
-   * running task's composer — INCLUDING while Fleet is pending or unavailable.
-   * Never allow writing to a historical `session_ref` solely because live pane
-   * metadata exists at that recycled address.
-   */
   const hasVerifiedTaskBinding = $derived(
     sessionOnly ||
       app.hasVerifiedTaskPane(taskId, bridgePaneId) ||
@@ -1172,16 +1127,9 @@
         bridgePaneId === (paneMeta?.bridge_pane_id || paneMeta?.pane_id))
   );
   const taskDestinationUnverified = $derived(
-    !sessionOnly &&
-      !hasVerifiedTaskBinding &&
-      !legacyConfirmed &&
-      (task?.status === 'running' || forceLive)
+    !sessionOnly && !hasVerifiedTaskBinding && (task?.status === 'running' || forceLive)
   );
 
-  /**
-   * A2 (v3 mobile half): Fail closed whenever a guarded occupant lacks a durable
-   * `agent_session_id` (null/empty/missing), matching Phase 2A's fail-closed rule.
-   */
   const guardIncompleteReason = $derived(
     pinnedOccupant ? occupantGuardIncompleteReason(pinnedOccupant) : null
   );
@@ -1386,7 +1334,8 @@
         <div class="conflict-text">
           <strong>Read-only — task pane unverified</strong>
           <span>
-            Waiting for Fleet to verify which live pane belongs to this task before enabling sends.
+            {taskFleetStatus ??
+              'Waiting for Fleet to verify which live pane belongs to this task before enabling sends.'}
           </span>
         </div>
         <button

@@ -549,17 +549,69 @@ describe('sending before the ref resolves', () => {
     expect(box.disabled).toBe(true);
   });
 
-  it('enables it once the machine list arrives', async () => {
+  it('enables it once the machine list and verified task pane identity arrive', async () => {
     draw();
     await flush();
 
-    app.setPanes([BOX_PANE]);
+    const verifiedBoxPane: Pane = {
+      ...BOX_PANE,
+      terminal_id: 'term_box_103',
+      provider: 'claude',
+      has_agent: true,
+      agent_session_id: 'sess_box_103',
+      occupancy_seq: 1,
+    };
+    app.setPanes([verifiedBoxPane]);
     app.setMachines(MACHINES);
     app.panesKnown = true;
+    app.setFleet({
+      generated_at: '2026-09-07T19:58:00Z',
+      totals: { working: 1, blocked: 0, queued: 0 },
+      machines: [
+        { machine: 'local', reachable: true },
+        { machine: 'box', reachable: true },
+      ],
+      projects: [
+        {
+          id: 5,
+          name: 'zecp2p',
+          status: 'active',
+          created_at: '2026-09-01T00:00:00Z',
+          updated_at: '2026-09-07T19:46:16Z',
+          panes: [
+            {
+              machine: 'box',
+              terminal_id: 'term_box_103',
+              pane_id: 'wC:p1',
+              bridge_pane_id: 'box/wC:p1',
+              occupancy_seq: 1,
+              provider: 'claude',
+              has_agent: true,
+              agent_status: 'working',
+              agent_session_id: 'sess_box_103',
+              workspace_id: 'wC',
+              workspace_label: 'zecp2p',
+              cwd: '/home/casper/src/zecp2p-traffic',
+              state: 'live',
+              task: {
+                id: 103,
+                title: TASK_103.title,
+                status: 'running',
+                owns_project_id: 5,
+                placement_mismatch: false,
+              },
+            },
+          ],
+          task_counts: { queued: 0, running: 1, done: 0, failed: 0, abandoned: 0 },
+        },
+      ],
+      unsorted_workspaces: [],
+    });
     await flush();
 
     const box = screen.getByPlaceholderText('Message this session…') as HTMLTextAreaElement;
     expect(box.disabled).toBe(false);
+    app.fleet = null;
   });
 });
 
@@ -896,6 +948,10 @@ describe('a session opened on its pane', () => {
     cwd: '/home/casper/src/launchpad-integrated',
     agent_status: 'idle',
     provider: 'codex',
+    has_agent: true,
+    terminal_id: 'term_codex_wh5',
+    agent_session_id: 'sess_codex_wh5',
+    occupancy_seq: 1,
   };
 
   const drawSession = (paneId: string) =>
