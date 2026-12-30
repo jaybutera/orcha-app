@@ -14,6 +14,8 @@ import {
 } from '../src/lib/api';
 import {
   buildFleetPaneFromLoop,
+  extractOccupantFromLoop,
+  isLoopPromptSupported,
   loopRequiresConfirmation,
   projectOpenLoopStats,
   sortLoopsForTriage,
@@ -461,7 +463,7 @@ describe('Phase 3 Fleet Open Loop enrichment, triage sorting & AppStore sync', (
     expect(flatStats.topLoops[0].id).toBe(201);
   });
 
-  it('builds guarded FleetPane metadata from an OpenLoop for 1-tap TaskDetail/session jumps', () => {
+  it('builds display/guard FleetPane metadata from an OpenLoop WITHOUT fabricating a live task binding (P0.2)', () => {
     const loop = makeLoop();
     const pane = buildFleetPaneFromLoop(loop);
     expect(pane).toBeDefined();
@@ -470,7 +472,110 @@ describe('Phase 3 Fleet Open Loop enrichment, triage sorting & AppStore sync', (
     expect(pane?.agent_session_id).toBe('6265bd79-session');
     expect(pane?.occupancy_seq).toBe(1);
     expect(pane?.guard).toEqual(loop.guard);
-    expect(pane?.task?.id).toBe(390);
+    // Historical loop metadata MUST NOT fabricate a live task binding
+    expect(pane?.task).toBeUndefined();
+
+    const occ = extractOccupantFromLoop(loop);
+    expect(occ).toEqual({
+      terminal_id: 'term_abc123',
+      provider: 'claude',
+      agent_session_id: '6265bd79-session',
+      occupancy_seq: 1,
+      has_agent: true,
+      source: 'loop',
+    });
+  });
+
+  it('suppresses linked-task prompts on socket-only remote machines while allowing local/http/unlinked loops (P1.5)', () => {
+    const socketRemoteTask = makeLoop({
+      task_id: 390,
+      machine: 'mini',
+      machine_transport: 'socket',
+    });
+    expect(isLoopPromptSupported(socketRemoteTask).supported).toBe(false);
+
+    const fleetWithSocketMachine: FleetResponse = {
+      generated_at: '2026-12-30T06:00:00Z',
+      hub_machine: 'macbook',
+      totals: { working: 0, blocked: 0, queued: 0 },
+      machines: [
+        { machine: 'macbook', is_hub: true, transport: 'local', reachable: true },
+        { machine: 'mini', is_hub: false, transport: 'socket', reachable: true },
+        { machine: 'desktop', is_hub: false, transport: 'http', reachable: true },
+      ],
+      projects: [],
+      unsorted_workspaces: [],
+    };
+    const inferredSocketTask = makeLoop({ task_id: 390, machine: 'mini' });
+    expect(
+      isLoopPromptSupported(inferredSocketTask, { fleet: fleetWithSocketMachine }).supported
+    ).toBe(false);
+
+    // Pane-only (no task_id) on socket remote and HTTP remote task remain supported
+    const socketPaneOnly = makeLoop({ task_id: null, machine: 'mini' });
+    expect(isLoopPromptSupported(socketPaneOnly, { fleet: fleetWithSocketMachine }).supported).toBe(
+      true
+    );
+    const httpRemoteTask = makeLoop({ task_id: 390, machine: 'desktop' });
+    expect(isLoopPromptSupported(httpRemoteTask, { fleet: fleetWithSocketMachine }).supported).toBe(
+      true
+    );
+  });
+
+  it('drops stale background snapshots after a newer mutation or hub switch (P1.1 & P2.1)', async () => {
+    const p0 = makeLoop({ id: 10, priority: 0, kind: 'blocked_prompt' });
+    const p1 = makeLoop({ id: 11, priority: 1 });
+    app.setOpenLoopsSnapshot({
+      loops: [p0, p1],
+      count: 2,
+      total_open: 2,
+      total_snoozed: 1,
+      total_uncertain: 0,
+      next_cursor: null,
+      generated_at: '2026-12-30T06:05:00Z',
+      passive: false,
+    });
+
+    // Background poll starts BEFORE a local resolve mutation lands
+    const staleSnapToken = app.beginLoopsSnapshot();
+    app.applyLoopMutation(
+      { ...p0, state: 'resolved', effective_state: 'resolved', resolved_at: '2026-12-30T06:06:00Z', version: 3 },
+      { prevStateHint: 'open' }
+    );
+    expect(app.openLoopsBadgeCount).toBe(1);
+
+    // Late background snapshot carrying the older 2-open state MUST be rejected
+    const applied = app.setOpenLoopsSnapshot(
+      {
+        loops: [p0, p1],
+        count: 2,
+        total_open: 2,
+        total_snoozed: 1,
+        total_uncertain: 0,
+        next_cursor: null,
+        generated_at: '2026-12-30T06:05:05Z',
+        passive: false,
+      },
+      { expectedEpoch: staleSnapToken.epoch, expectedConnGen: staleSnapToken.connGen }
+    );
+    expect(applied).toBe(false);
+    expect(app.openLoopsBadgeCount).toBe(1);
+    expect(app.openLoops.map((l) => l.id)).toEqual([11]);
+
+    // Unsnoozing a loop absent from the partial open-only cache uses prevStateHint accurately
+    const snoozed = makeLoop({ id: 55, state: 'open', effective_state: 'open', snooze_until: null });
+    app.applyLoopMutation(snoozed, { prevStateHint: 'snoozed' });
+    expect(app.openLoopsTotal).toBe(2);
+    expect(app.snoozedLoopsTotal).toBe(0);
+
+    // Switching hub URL bumps connectionGeneration and resets all hub-scoped caches
+    const prevConnGen = app.connectionGeneration;
+    app.loopsUnsupported = true;
+    await app.updateSettings({ bridgeUrl: 'http://hub-b.local:17988' });
+    expect(app.connectionGeneration).toBe(prevConnGen + 1);
+    expect(app.loopsUnsupported).toBe(false);
+    expect(app.openLoops).toEqual([]);
+    expect(app.openLoopsTotal).toBe(0);
   });
 
   it('syncs open loops, P0 badge, needsAttention, live mutations, and guarded jumps in AppStore', () => {
@@ -533,21 +638,29 @@ describe('Phase 3 Fleet Open Loop enrichment, triage sorting & AppStore sync', (
     expect(app.handleBack()).toBe(true);
     expect(app.tab).toBe('fleet');
 
-    // 1-tap guarded jump to task-linked loop
+    // 1-tap guarded jump to task-linked loop preserves expectedPaneId & expectedOccupant
     app.openLoopTarget(p0);
     expect(app.tab).toBe('fleet');
     expect(app.route).toMatchObject({
       screen: 'task',
       taskId: 390,
       projectId: 3,
-      paneId: 'macbook/w3:pX',
+      expectedPaneId: 'macbook/w3:pX',
+      expectedOccupant: expect.objectContaining({
+        terminal_id: 'term_abc123',
+        agent_session_id: '6265bd79-session',
+        occupancy_seq: 1,
+      }),
     });
 
-    // 1-tap guarded jump to pane-only loop
+    // 1-tap guarded jump to pane-only loop preserves expectedOccupant
     app.openLoopTarget(p1);
     expect(app.route).toMatchObject({
       screen: 'session',
       paneId: 'macbook/w4:p2',
+      expectedOccupant: expect.objectContaining({
+        terminal_id: 'term_abc123',
+      }),
     });
   });
 });

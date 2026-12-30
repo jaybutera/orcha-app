@@ -5,15 +5,18 @@ import { DEFAULTS, loadSettings, saveSettings, POLL_INTERVALS, type Settings } f
 import { paneIndex, type PaneIndex } from './live';
 import {
   buildFleetPaneFromLoop,
+  extractOccupantFromLoop,
   loopEffectiveState,
   projectOpenLoopStats,
   sortLoopsForTriage,
+  type PaneOccupant,
 } from './fleet';
 import type {
   FleetPane,
   FleetProject,
   FleetResponse,
   LoopListResponse,
+  LoopState,
   Machine,
   MachinesMeta,
   OpenLoop,
@@ -32,6 +35,10 @@ export type FleetRoute =
       taskId: number;
       projectId: number;
       paneId?: string;
+      /** Intended pane destination from an Open Loop (never enables sessionOnly or fabricates live binding). */
+      expectedPaneId?: string;
+      /** Authoritative expected occupant snapshot from an Open Loop (Audit P0.2). */
+      expectedOccupant?: PaneOccupant;
       paneMeta?: FleetPane;
       unlinked?: boolean;
     }
@@ -46,7 +53,13 @@ export type FleetRoute =
    * opened onto a dead pane. This route addresses the pane the bridge is
    * actually serving, so every live session can be opened and answered.
    */
-  | { screen: 'session'; paneId: string; paneMeta?: FleetPane }
+  | {
+      screen: 'session';
+      paneId: string;
+      paneMeta?: FleetPane;
+      /** Authoritative expected occupant snapshot from an Open Loop (Audit P0.2). */
+      expectedOccupant?: PaneOccupant;
+    }
   /** The list of those sessions, straight from the bridge's /panes. */
   | { screen: 'sessions' };
 
@@ -80,6 +93,16 @@ class AppStore {
   inboxProjectFilter = $state<number | null>(null);
   /** Monotonic revision bumped after loop mutations to trigger live cross-sync. */
   loopsSyncRevision = $state(0);
+  /** Monotonic generation incremented whenever bridgeUrl or bearer token changes (Audit P1.1). */
+  connectionGeneration = $state(0);
+  /** Monotonic epoch guarding global Open Loops snapshot writes against stale background polls (Audit P2.1). */
+  private loopsSnapshotEpoch = 0;
+  /** LIFO back-button dismissers for active modals/sheets (Audit P0.1). */
+  private backDismissers: (() => boolean)[] = [];
+
+  get connectionKey(): string {
+    return `${this.settings.bridgeUrl}\0${this.settings.token}`;
+  }
 
   /** Scroll offsets kept per tab so switching tabs restores position. */
   scroll = $state<Record<string, number>>({});
@@ -306,8 +329,28 @@ class AppStore {
     }
   }
 
-  /** Record a snapshot from GET /projtrack/loops (typically unfiltered `state=open`). */
-  setOpenLoopsSnapshot(res: LoopListResponse, opts: { replaceList?: boolean } = {}) {
+  /** Capture a generation token before starting a global Open Loops snapshot fetch (Audit P2.1). */
+  beginLoopsSnapshot(): { epoch: number; connGen: number } {
+    return { epoch: this.loopsSnapshotEpoch, connGen: this.connectionGeneration };
+  }
+
+  /**
+   * Record a snapshot from GET /projtrack/loops (typically unfiltered `state=open`).
+   * Drops stale snapshots if a newer mutation, snapshot, or hub switch occurred while in flight.
+   */
+  setOpenLoopsSnapshot(
+    res: LoopListResponse,
+    opts: { replaceList?: boolean; expectedEpoch?: number; expectedConnGen?: number } = {}
+  ): boolean {
+    if (
+      opts.expectedConnGen !== undefined &&
+      opts.expectedConnGen !== this.connectionGeneration
+    ) {
+      return false;
+    }
+    if (opts.expectedEpoch !== undefined && opts.expectedEpoch !== this.loopsSnapshotEpoch) {
+      return false;
+    }
     this.openLoopsTotal = res.total_open ?? 0;
     this.snoozedLoopsTotal = res.total_snoozed ?? 0;
     this.uncertainLoopsTotal = res.total_uncertain ?? 0;
@@ -317,33 +360,52 @@ class AppStore {
     if (opts.replaceList !== false) {
       this.openLoops = sortLoopsForTriage(res.loops ?? []);
     }
+    this.loopsSnapshotEpoch += 1;
+    return true;
   }
 
   /** Graceful backward compatibility when an older backend returns 404/501 for /projtrack/loops. */
-  enableLoopsUnsupported() {
+  enableLoopsUnsupported(expectedConnGen?: number) {
+    if (expectedConnGen !== undefined && expectedConnGen !== this.connectionGeneration) return;
     this.loopsUnsupported = true;
     this.loopsKnown = false;
     this.openLoops = [];
     this.openLoopsTotal = 0;
     this.snoozedLoopsTotal = 0;
     this.uncertainLoopsTotal = 0;
+    this.loopsSnapshotEpoch += 1;
   }
 
   /**
    * Optimistically reflect a single loop mutation into the global cache and bump
-   * `loopsSyncRevision` so Inbox, Fleet cards, and AppShell badges cross-sync immediately.
+   * `loopsSnapshotEpoch` + `loopsSyncRevision` so older background snapshots cannot
+   * overwrite the mutation (Audit P2.1) and Fleet/AppShell cross-sync immediately.
+   *
+   * Pass `prevStateHint` when mutating a loop outside the partial open-only cache
+   * (e.g. unsnoozing or reopening) so aggregate counts stay accurate.
    */
-  applyLoopMutation(updated: OpenLoop) {
+  applyLoopMutation(
+    updated: OpenLoop,
+    opts: { prevStateHint?: LoopState; prevUncertainHint?: boolean; expectedConnGen?: number } = {}
+  ) {
+    if (
+      opts.expectedConnGen !== undefined &&
+      opts.expectedConnGen !== this.connectionGeneration
+    ) {
+      return;
+    }
     const prev = this.openLoops.find((l) => l.id === updated.id);
-    const prevState = prev ? loopEffectiveState(prev) : null;
+    const prevState = prev ? loopEffectiveState(prev) : (opts.prevStateHint ?? null);
     const nextState = loopEffectiveState(updated);
-    const prevUncertain = prev?.active_run?.status === 'unknown';
+    const prevUncertain = prev
+      ? prev.active_run?.status === 'unknown'
+      : opts.prevUncertainHint;
     const nextUncertain = updated.active_run?.status === 'unknown';
 
     if (nextState === 'open') {
       const rest = this.openLoops.filter((l) => l.id !== updated.id);
       this.openLoops = sortLoopsForTriage([...rest, updated]);
-      if (this.loopsKnown && prevState !== 'open') {
+      if (this.loopsKnown && prevState !== null && prevState !== 'open') {
         this.openLoopsTotal += 1;
         if (prevState === 'snoozed') {
           this.snoozedLoopsTotal = Math.max(0, this.snoozedLoopsTotal - 1);
@@ -352,24 +414,27 @@ class AppStore {
     } else {
       if (prev) {
         this.openLoops = this.openLoops.filter((l) => l.id !== updated.id);
-        if (this.loopsKnown && prevState === 'open') {
+      }
+      if (this.loopsKnown && prevState !== null) {
+        if (prevState === 'open') {
           this.openLoopsTotal = Math.max(0, this.openLoopsTotal - 1);
         }
-      }
-      if (this.loopsKnown && nextState === 'snoozed' && prevState !== 'snoozed') {
-        this.snoozedLoopsTotal += 1;
-      } else if (this.loopsKnown && prevState === 'snoozed' && nextState !== 'snoozed') {
-        this.snoozedLoopsTotal = Math.max(0, this.snoozedLoopsTotal - 1);
+        if (nextState === 'snoozed' && prevState !== 'snoozed') {
+          this.snoozedLoopsTotal += 1;
+        } else if (prevState === 'snoozed' && nextState !== 'snoozed') {
+          this.snoozedLoopsTotal = Math.max(0, this.snoozedLoopsTotal - 1);
+        }
       }
     }
 
-    if (this.loopsKnown) {
+    if (this.loopsKnown && prevUncertain !== undefined) {
       if (!prevUncertain && nextUncertain) this.uncertainLoopsTotal += 1;
       else if (prevUncertain && !nextUncertain) {
         this.uncertainLoopsTotal = Math.max(0, this.uncertainLoopsTotal - 1);
       }
     }
 
+    this.loopsSnapshotEpoch += 1;
     this.loopsSyncRevision += 1;
   }
 
@@ -377,7 +442,7 @@ class AppStore {
     this.loopsSyncRevision += 1;
   }
 
-  /** Reset Open Loops cache (used on reconnect/settings change or in tests). */
+  /** Reset Open Loops cache (used on hub switch or in tests). */
   resetLoopsState() {
     this.openLoops = [];
     this.openLoopsTotal = 0;
@@ -388,6 +453,7 @@ class AppStore {
     this.loopsUpdatedAt = null;
     this.inboxProjectFilter = null;
     this.loopsSyncRevision = 0;
+    this.loopsSnapshotEpoch += 1;
   }
 
   /**
@@ -440,8 +506,33 @@ class AppStore {
   }
 
   async updateSettings(patch: Partial<Settings>) {
+    const prevKey = this.connectionKey;
     this.settings = { ...this.settings, ...patch };
+    const nextKey = this.connectionKey;
+    if (prevKey !== nextKey) {
+      // Hub URL or bearer token changed: invalidate all hub-scoped caches and bump
+      // connectionGeneration so stale cards/responses can never mutate the new hub (Audit P1.1).
+      this.connectionGeneration += 1;
+      this.fleet = null;
+      this.fleetLegacyFallback = false;
+      this.panes = [];
+      this.panesKnown = false;
+      this.machines = [];
+      this.machinesMeta = null;
+      this.bridgeError = null;
+      this.failures = 0;
+      this.resetLoopsState();
+    }
     await saveSettings(this.settings);
+  }
+
+  /** Register a LIFO Android Back dismisser (e.g. an open confirmation sheet) (Audit P0.1). */
+  registerBackDismisser(fn: () => boolean): () => void {
+    this.backDismissers.push(fn);
+    return () => {
+      const idx = this.backDismissers.lastIndexOf(fn);
+      if (idx !== -1) this.backDismissers.splice(idx, 1);
+    };
   }
 
   // ---------- navigation ----------
@@ -490,15 +581,20 @@ class AppStore {
     });
   }
 
-  /** Open a session by its bridge pane id, from Fleet, Sessions, or a chat event. */
-  openSession(paneId: string, paneMeta?: FleetPane) {
+  /** Open a session by its bridge pane id, from Fleet, Sessions, Inbox, or a chat event. */
+  openSession(paneId: string, paneMeta?: FleetPane, expectedOccupant?: PaneOccupant) {
     const root: FleetRoute =
       this.fleetRoot === 'fleet' && !this.fleetLegacyFallback
         ? { screen: 'fleet' }
         : { screen: 'sessions' };
     this.stack = [
       root,
-      paneMeta ? { screen: 'session', paneId, paneMeta } : { screen: 'session', paneId },
+      {
+        screen: 'session',
+        paneId,
+        ...(paneMeta ? { paneMeta } : {}),
+        ...(expectedOccupant ? { expectedOccupant } : {}),
+      },
     ];
     this.setTab('fleet');
   }
@@ -513,7 +609,12 @@ class AppStore {
   openTask(
     taskId: number,
     projectId: number,
-    opts?: { paneId?: string; paneMeta?: FleetPane }
+    opts?: {
+      paneId?: string;
+      expectedPaneId?: string;
+      expectedOccupant?: PaneOccupant;
+      paneMeta?: FleetPane;
+    }
   ) {
     const root: FleetRoute =
       this.fleetRoot === 'fleet' && !this.fleetLegacyFallback
@@ -527,6 +628,8 @@ class AppStore {
         taskId,
         projectId,
         ...(opts?.paneId ? { paneId: opts.paneId } : {}),
+        ...(opts?.expectedPaneId ? { expectedPaneId: opts.expectedPaneId } : {}),
+        ...(opts?.expectedOccupant ? { expectedOccupant: opts.expectedOccupant } : {}),
         ...(opts?.paneMeta ? { paneMeta: opts.paneMeta } : {}),
       },
     ];
@@ -535,23 +638,27 @@ class AppStore {
 
   /**
    * 1-tap guarded jump from an Open Loop into TaskDetail, live guarded session,
-   * or ProjectDetail (for project-only loops without a linked task or pane).
+   * or ProjectDetail (Audit P0.2).
+   *
+   * ALWAYS preserves the loop's own authoritative occupant snapshot as `expectedOccupant`
+   * (never substituting a newer Fleet occupant) and NEVER fabricates a live task binding
+   * from historical loop metadata.
    */
   openLoopTarget(loop: OpenLoop) {
     const bridgePaneId = loop.bridge_pane_id?.trim() || undefined;
-    const paneMeta =
-      (bridgePaneId ? this.fleetPaneFor(bridgePaneId) : undefined) ??
-      buildFleetPaneFromLoop(loop);
+    const expectedOccupant = extractOccupantFromLoop(loop) ?? undefined;
+    const loopPaneMeta = buildFleetPaneFromLoop(loop);
 
     if (loop.task_id != null) {
       this.openTask(loop.task_id, loop.project_id, {
-        paneId: bridgePaneId,
-        paneMeta,
+        expectedPaneId: bridgePaneId,
+        expectedOccupant,
+        paneMeta: loopPaneMeta,
       });
       return;
     }
     if (bridgePaneId) {
-      this.openSession(bridgePaneId, paneMeta);
+      this.openSession(bridgePaneId, loopPaneMeta, expectedOccupant);
       return;
     }
     const root: FleetRoute =
@@ -562,11 +669,14 @@ class AppStore {
     this.setTab('fleet');
   }
 
-  /** Android back: pop the Fleet stack, else leave secondary tab, else let the app exit. */
+  /** Android back: dismiss active sheets/modals first, else pop Fleet stack, else leave secondary tab. */
   handleBack(): boolean {
     if (this.settingsOpen) {
       this.settingsOpen = false;
       return true;
+    }
+    for (let i = this.backDismissers.length - 1; i >= 0; i -= 1) {
+      if (this.backDismissers[i]()) return true;
     }
     if (this.tab === 'inbox' || this.tab === 'chat' || this.tab === 'usage') {
       this.setTab('fleet');

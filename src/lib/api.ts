@@ -172,6 +172,18 @@ export function isPaneBlockedDialogError(err: unknown): boolean {
   );
 }
 
+/**
+ * True when the backend refuses a remote task prompt on a socket-only remote machine
+ * (`501 socket_remote_followup_unsupported`, OPEN-LOOPS-SPEC v8 §4.4).
+ */
+export function isSocketRemoteUnsupportedError(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    err.status === 501 &&
+    apiErrorCode(err) === 'socket_remote_followup_unsupported'
+  );
+}
+
 /** Generate a unique idempotency key (`client_op_id`) for mutating Open Loop requests. */
 export function generateClientOpId(prefix = 'app'): string {
   const c = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;

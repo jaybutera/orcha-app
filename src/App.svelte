@@ -153,59 +153,72 @@
     // not up to 20s later.
     const pollPanes = async () => {
       if (!app.visible) return;
+      const reqConnGen = app.connectionGeneration;
+      const reqSettings = { ...app.settings };
       try {
-        const r = await bridge.panes(app.settings);
+        const r = await bridge.panes(reqSettings);
+        if (reqConnGen !== app.connectionGeneration) return;
         app.setPanes(r.panes ?? []);
         app.bridgeError = null;
       } catch (e) {
-        // The bridge may not be up. `panesKnown` stays as it was, so screens
-        // fall back to the ledger rather than calling every session an orphan
-        // — but the reason is kept now, because screens that wait on this list
-        // used to wait on it silently and forever.
-        // Named, the way the projtrack banner names its address. Without it a
-        // reader is told the bridge said something without being told which
-        // bridge, and the whole question in that moment — the two addresses in
-        // Settings are separate, and one of them is wrong — is which one it
-        // asked.
+        if (reqConnGen !== app.connectionGeneration) return;
         app.bridgeError = apiFailureText(
-          `the pane bridge at ${app.settings.bridgeUrl}`,
+          `the pane bridge at ${reqSettings.bridgeUrl}`,
           e,
-          !!app.settings.token
+          !!reqSettings.token
         );
       }
       try {
-        const m = await bridge.machines(app.settings);
+        const m = await bridge.machines(reqSettings);
+        if (reqConnGen !== app.connectionGeneration) return;
         app.setMachines(m.machines ?? [], {
           capabilities: m.capabilities,
           features: m.features,
           multi_machine_tabs: m.multi_machine_tabs,
         });
       } catch {
-        // A bridge without /machines is an older one. The machines named by
-        // the panes themselves still come through, so a session on another
-        // machine keeps resolving; what is lost is only knowing about a
-        // machine that currently has no panes on it.
+        // Older bridges without /machines still resolve machines named by panes.
       }
     };
     void pollPanes();
     const paneTimer = setInterval(pollPanes, app.intervals.projects);
 
     // Live cross-sync for Open Loops badge & needsAttention while on other tabs.
+    // Guarded by snapshot epoch & connectionGeneration so stale background polls can
+    // never overwrite newer mutations or leak across hub switches (Audit P1.1 & P2.1).
     const pollLoops = async () => {
       if (!app.visible || app.loopsUnsupported) return;
       if (typeof projtrack.loops?.list !== 'function') return;
+      const snap = app.beginLoopsSnapshot();
+      const reqSettings = { ...app.settings };
       try {
-        const res = await projtrack.loops.list(app.settings, { state: 'open', limit: 50 });
-        app.setOpenLoopsSnapshot(res);
+        const res = await projtrack.loops.list(reqSettings, { state: 'open', limit: 50 });
+        app.setOpenLoopsSnapshot(res, {
+          expectedEpoch: snap.epoch,
+          expectedConnGen: snap.connGen,
+        });
       } catch (e) {
         if (isLoopsUnsupportedError(e)) {
-          app.enableLoopsUnsupported();
+          app.enableLoopsUnsupported(snap.connGen);
         }
         // Background badge sync swallows transient outages (the active screen owns error banners).
       }
     };
     void pollLoops();
     const loopsTimer = setInterval(pollLoops, app.intervals.projects);
+
+    // Re-poll panes & loops immediately after a hub URL/token switch (Audit P1.1).
+    let lastConnGen = app.connectionGeneration;
+    const stopConnWatch = $effect.root(() => {
+      $effect(() => {
+        const gen = app.connectionGeneration;
+        if (gen !== lastConnGen) {
+          lastConnGen = gen;
+          void pollPanes();
+          void pollLoops();
+        }
+      });
+    });
 
     // The orchestrator's news while the chat is not on screen: the tab dot, a
     // toast, and a system notification. Lives here rather than in Chat because
@@ -218,6 +231,7 @@
       window.removeEventListener('popstate', onPop);
       clearInterval(paneTimer);
       clearInterval(loopsTimer);
+      stopConnWatch();
       stopChatWatch();
     };
   });
@@ -233,7 +247,9 @@
 
   {#if app.tab === 'inbox'}
     <div class="pane full">
-      <Inbox onOpenLoopTarget={openLoopTarget} />
+      {#key app.connectionGeneration}
+        <Inbox onOpenLoopTarget={openLoopTarget} />
+      {/key}
     </div>
   {:else if app.tab === 'chat'}
     <div class="pane full">
@@ -246,14 +262,16 @@
     <div class="split">
       <div class="master">
         {#if fleetRoot === 'fleet'}
-          <Fleet
-            onOpenProject={openProject}
-            onOpenPane={openFleetPane}
-            onOpenSession={openSession}
-            onOpenInbox={openInbox}
-            selectedProjectId={selectedProjectId}
-            selectedPaneId={selectedPaneId}
-          />
+          {#key app.connectionGeneration}
+            <Fleet
+              onOpenProject={openProject}
+              onOpenPane={openFleetPane}
+              onOpenSession={openSession}
+              onOpenInbox={openInbox}
+              selectedProjectId={selectedProjectId}
+              selectedPaneId={selectedPaneId}
+            />
+          {/key}
         {:else if fleetRoot === 'projects'}
           <Projects
             onOpenProject={openProject}
@@ -270,9 +288,11 @@
       </div>
       <div class="detail">
         {#if route.screen === 'task'}
-          {#key route.taskId}
+          {#key `${app.connectionGeneration}:${route.taskId}:${route.expectedPaneId ?? ''}`}
             <TaskDetail
               taskId={route.taskId}
+              expectedPaneId={route.expectedPaneId}
+              expectedOccupant={route.expectedOccupant}
               paneMeta={route.paneMeta}
               unlinked={route.unlinked}
               onBack={() => app.pop()}
@@ -280,16 +300,17 @@
             />
           {/key}
         {:else if route.screen === 'session'}
-          {#key route.paneId}
+          {#key `${app.connectionGeneration}:${route.paneId}:${route.expectedOccupant?.terminal_id ?? ''}`}
             <TaskDetail
               paneId={route.paneId}
+              expectedOccupant={route.expectedOccupant}
               paneMeta={route.paneMeta}
               onBack={() => app.pop()}
               onComposerFocus={(f) => (composerFocused = f)}
             />
           {/key}
         {:else if route.screen === 'project'}
-          {#key route.projectId}
+          {#key `${app.connectionGeneration}:${route.projectId}`}
             <ProjectDetail
               projectId={route.projectId}
               onBack={() => app.pop()}
@@ -312,18 +333,20 @@
   {:else}
     <div class="pane full">
       {#if route.screen === 'fleet'}
-        <Fleet
-          onOpenProject={openProject}
-          onOpenPane={openFleetPane}
-          onOpenSession={openSession}
-          onOpenInbox={openInbox}
-        />
+        {#key app.connectionGeneration}
+          <Fleet
+            onOpenProject={openProject}
+            onOpenPane={openFleetPane}
+            onOpenSession={openSession}
+            onOpenInbox={openInbox}
+          />
+        {/key}
       {:else if route.screen === 'sessions'}
         <Sessions onOpenSession={openSession} onSelectRoot={selectFleetRoot} />
       {:else if route.screen === 'projects'}
         <Projects onOpenProject={openProject} onSelectRoot={selectFleetRoot} />
       {:else if route.screen === 'project'}
-        {#key route.projectId}
+        {#key `${app.connectionGeneration}:${route.projectId}`}
           <div class="pushed">
             <ProjectDetail
               projectId={route.projectId}
@@ -335,10 +358,12 @@
           </div>
         {/key}
       {:else if route.screen === 'task'}
-        {#key route.taskId}
+        {#key `${app.connectionGeneration}:${route.taskId}:${route.expectedPaneId ?? ''}`}
           <div class="pushed">
             <TaskDetail
               taskId={route.taskId}
+              expectedPaneId={route.expectedPaneId}
+              expectedOccupant={route.expectedOccupant}
               paneMeta={route.paneMeta}
               unlinked={route.unlinked}
               onBack={() => app.pop()}
@@ -347,10 +372,11 @@
           </div>
         {/key}
       {:else if route.screen === 'session'}
-        {#key route.paneId}
+        {#key `${app.connectionGeneration}:${route.paneId}:${route.expectedOccupant?.terminal_id ?? ''}`}
           <div class="pushed">
             <TaskDetail
               paneId={route.paneId}
+              expectedOccupant={route.expectedOccupant}
               paneMeta={route.paneMeta}
               onBack={() => app.pop()}
               onComposerFocus={(f) => (composerFocused = f)}

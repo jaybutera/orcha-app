@@ -31,6 +31,8 @@ const taskMock = vi.fn();
 const readMock = vi.fn();
 const paneMock = vi.fn();
 
+const syncPaneMock = vi.fn();
+
 vi.mock('../src/lib/api', async () => {
   const actual = await vi.importActual<typeof import('../src/lib/api')>('../src/lib/api');
   return {
@@ -38,6 +40,7 @@ vi.mock('../src/lib/api', async () => {
     projtrack: {
       ...actual.projtrack,
       fleet: (...a: unknown[]) => fleetMock(...a),
+      syncPane: (...a: unknown[]) => syncPaneMock(...a),
       summary: (...a: unknown[]) => summaryMock(...a),
       project: (...a: unknown[]) => projectMock(...a),
       task: (...a: unknown[]) => taskMock(...a),
@@ -274,6 +277,7 @@ beforeEach(() => {
     agent_status: 'idle',
   });
   revokeConfirmMock.mockResolvedValue({ ok: true, revoked: 1 });
+  syncPaneMock.mockResolvedValue({ found: false, pane: null });
 });
 
 afterEach(cleanup);
@@ -747,5 +751,690 @@ describe('Phase 3 AppShell Inbox badge & Fleet project open-loop pill integratio
     const pill = screen.getByTestId('fleet-project-loops-pill');
     await fireEvent.click(pill);
     expect(onOpenInbox).toHaveBeenCalledWith(3);
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe('Astra Phase 3 Audit Regression Suite (§7 P0, P1, P2)', () => {
+  it('P0.1A: Android Back dismisses & revokes confirmation sheet before switching tabs; navigating away revokes exactly once', async () => {
+    const loop = makeLoop({ id: 101, version: 2 });
+    fleetMock.mockResolvedValue(sampleFleetWithLoops([loop]));
+    listLoopsMock.mockResolvedValue(sampleListResponse([loop]));
+    confirmLoopMock.mockResolvedValueOnce({
+      token: 'tok_back_1',
+      loop_id: 101,
+      loop_version: 2,
+      action_id: 'ship',
+      expires_at: '2026-12-30T06:20:00Z',
+    });
+
+    app.tab = 'inbox';
+    render(App);
+    await flush();
+
+    const shipBtn = screen
+      .getAllByTestId('loop-suggested-action')
+      .find((b) => b.getAttribute('data-action-id') === 'ship');
+    await fireEvent.click(shipBtn!);
+    await flush();
+    expect(screen.getByTestId('loop-confirm-sheet')).toBeTruthy();
+
+    // Android Back dismisses confirmation sheet, stays on Inbox, and revokes token exactly once
+    expect(app.handleBack()).toBe(true);
+    await flush();
+    expect(app.tab).toBe('inbox');
+    expect(screen.queryByTestId('loop-confirm-sheet')).toBeNull();
+    expect(revokeConfirmMock).toHaveBeenCalledTimes(1);
+    expect(revokeConfirmMock).toHaveBeenCalledWith(
+      expect.anything(),
+      101,
+      expect.objectContaining({ token: 'tok_back_1', action_id: 'ship', actor: 'app' })
+    );
+
+    // Open a second token and navigate directly away to Fleet tab -> unmount revokes exactly once
+    confirmLoopMock.mockResolvedValueOnce({
+      token: 'tok_nav_2',
+      loop_id: 101,
+      loop_version: 2,
+      action_id: 'ship',
+      expires_at: '2026-12-30T06:21:00Z',
+    });
+    revokeConfirmMock.mockClear();
+
+    await fireEvent.click(shipBtn!);
+    await flush();
+    expect(screen.getByTestId('loop-confirm-sheet')).toBeTruthy();
+
+    app.setTab('fleet');
+    await flush();
+    expect(revokeConfirmMock).toHaveBeenCalledTimes(1);
+    expect(revokeConfirmMock).toHaveBeenCalledWith(
+      expect.anything(),
+      101,
+      expect.objectContaining({ token: 'tok_nav_2', action_id: 'ship', actor: 'app' })
+    );
+  });
+
+  it('P0.1B: unmounting before /confirm resolves immediately revokes the late token', async () => {
+    const loop = makeLoop({ id: 102, version: 1 });
+    listLoopsMock.mockResolvedValue(sampleListResponse([loop]));
+    const pendingConfirm = deferred<{
+      token: string;
+      loop_id: number;
+      loop_version: number;
+      action_id: string;
+      expires_at: string;
+    }>();
+    confirmLoopMock.mockReturnValueOnce(pendingConfirm.promise);
+
+    const { unmount } = render(Inbox);
+    await flush();
+
+    const shipBtn = screen
+      .getAllByTestId('loop-suggested-action')
+      .find((b) => b.getAttribute('data-action-id') === 'ship');
+    await fireEvent.click(shipBtn!);
+
+    // Navigate away / unmount while /confirm is still pending
+    unmount();
+    pendingConfirm.resolve({
+      token: 'tok_late_unmount',
+      loop_id: 102,
+      loop_version: 1,
+      action_id: 'ship',
+      expires_at: '2026-12-30T06:22:00Z',
+    });
+    await flush();
+
+    expect(revokeConfirmMock).toHaveBeenCalledTimes(1);
+    expect(revokeConfirmMock).toHaveBeenCalledWith(
+      expect.anything(),
+      102,
+      expect.objectContaining({ token: 'tok_late_unmount', action_id: 'ship', actor: 'app' })
+    );
+  });
+
+  it('P0.1C: resolving two concurrent confirmation requests in reverse order revokes the older token and keeps the newer draft', async () => {
+    const loopA = makeLoop({
+      id: 201,
+      priority: 0,
+      headline: 'Loop A',
+      suggested_actions: [
+        { id: 'act_a', label: 'Action A', type: 'prompt', payload: { text: 'PROMPT_A' } },
+      ],
+    });
+    const loopB = makeLoop({
+      id: 202,
+      priority: 1,
+      headline: 'Loop B',
+      suggested_actions: [
+        { id: 'act_b', label: 'Action B', type: 'prompt', payload: { text: 'PROMPT_B' } },
+      ],
+    });
+    listLoopsMock.mockResolvedValue(sampleListResponse([loopA, loopB]));
+
+    const dA = deferred<{
+      token: string;
+      loop_id: number;
+      loop_version: number;
+      action_id: string;
+      expires_at: string;
+    }>();
+    const dB = deferred<{
+      token: string;
+      loop_id: number;
+      loop_version: number;
+      action_id: string;
+      expires_at: string;
+    }>();
+    confirmLoopMock.mockReturnValueOnce(dA.promise).mockReturnValueOnce(dB.promise);
+
+    render(Inbox);
+    await flush();
+
+    const btnA = screen
+      .getAllByTestId('loop-suggested-action')
+      .find((b) => b.getAttribute('data-action-id') === 'act_a');
+    const btnB = screen
+      .getAllByTestId('loop-suggested-action')
+      .find((b) => b.getAttribute('data-action-id') === 'act_b');
+
+    await fireEvent.click(btnA!);
+    await fireEvent.click(btnB!);
+
+    // Resolve B first, then A (reverse order!)
+    dB.resolve({
+      token: 'tok_B_new',
+      loop_id: 202,
+      loop_version: 1,
+      action_id: 'act_b',
+      expires_at: '2026-12-30T06:22:00Z',
+    });
+    await flush();
+    expect(screen.getByTestId('confirm-verbatim-payload').textContent).toBe('PROMPT_B');
+
+    dA.resolve({
+      token: 'tok_A_stale',
+      loop_id: 201,
+      loop_version: 1,
+      action_id: 'act_a',
+      expires_at: '2026-12-30T06:22:00Z',
+    });
+    await flush();
+
+    // Newer draft B must remain intact, and stale token A must be revoked immediately!
+    expect(screen.getByTestId('confirm-verbatim-payload').textContent).toBe('PROMPT_B');
+    expect(revokeConfirmMock).toHaveBeenCalledTimes(1);
+    expect(revokeConfirmMock).toHaveBeenCalledWith(
+      expect.anything(),
+      201,
+      expect.objectContaining({ token: 'tok_A_stale', action_id: 'act_a', actor: 'app' })
+    );
+  });
+
+  it('P0.1D: pre-claim /action failure (e.g. 503 unavailable executor) still revokes the token on Cancel', async () => {
+    const loop = makeLoop({ id: 203, version: 3 });
+    listLoopsMock.mockResolvedValue(sampleListResponse([loop]));
+    confirmLoopMock.mockResolvedValueOnce({
+      token: 'tok_preclaim_1',
+      loop_id: 203,
+      loop_version: 3,
+      action_id: 'ship',
+      expires_at: '2026-12-30T06:23:00Z',
+    });
+    executeLoopMock.mockRejectedValueOnce(new ApiError('HTTP 503: executor unavailable', 503));
+
+    render(Inbox);
+    await flush();
+
+    const shipBtn = screen
+      .getAllByTestId('loop-suggested-action')
+      .find((b) => b.getAttribute('data-action-id') === 'ship');
+    await fireEvent.click(shipBtn!);
+    await flush();
+
+    await fireEvent.click(screen.getByTestId('confirm-execute-btn'));
+    await flush();
+
+    expect(screen.getByTestId('confirm-error').textContent).toContain('503');
+    // Confirm button stays disabled (no blind duplicate execution), Cancel revokes token!
+    expect((screen.getByTestId('confirm-execute-btn') as HTMLButtonElement).disabled).toBe(true);
+
+    await fireEvent.click(screen.getByTestId('confirm-cancel-btn'));
+    await flush();
+
+    expect(revokeConfirmMock).toHaveBeenCalledTimes(1);
+    expect(revokeConfirmMock).toHaveBeenCalledWith(
+      expect.anything(),
+      203,
+      expect.objectContaining({ token: 'tok_preclaim_1', action_id: 'ship', actor: 'app' })
+    );
+  });
+
+  it('P0.2A: opening a loop whose stored occupant differs from current Fleet locks TaskDetail into read-only conflict mode', async () => {
+    // Loop captured occupant A (term_A, sess_A, seq 12)
+    const loopA = makeLoop({
+      id: 301,
+      task_id: null,
+      bridge_pane_id: 'macbook/w3:pX',
+      terminal_id: 'term_A',
+      agent_session_id: 'sess_A',
+      occupancy_seq: 12,
+      guard: {
+        expected_terminal_id: 'term_A',
+        expected_provider: 'claude',
+        expected_agent_session_id: 'sess_A',
+        expected_occupancy_seq: 12,
+      },
+    });
+
+    // Fleet already refreshed and shows replacement occupant B on the same pane!
+    const fleetWithOccupantB: FleetResponse = {
+      generated_at: '2026-12-30T06:25:00Z',
+      totals: { working: 1, blocked: 0, queued: 0, open_loops: 1 },
+      machines: [{ machine: 'macbook', reachable: true }],
+      projects: [
+        {
+          id: 3,
+          name: 'Herdr reliability',
+          status: 'active',
+          created_at: '2026-12-01T00:00:00Z',
+          updated_at: '2026-12-30T06:25:00Z',
+          panes: [
+            {
+              machine: 'macbook',
+              terminal_id: 'term_B',
+              pane_id: 'w3:pX',
+              bridge_pane_id: 'macbook/w3:pX',
+              occupancy_seq: 13,
+              provider: 'claude',
+              has_agent: true,
+              agent_status: 'idle',
+              agent_session_id: 'sess_B',
+              workspace_id: 'w3',
+              workspace_label: 'Herdr',
+              cwd: '/dev',
+              state: 'live',
+            },
+          ],
+        },
+      ],
+      unsorted_workspaces: [],
+    };
+    fleetMock.mockResolvedValue(fleetWithOccupantB);
+    listLoopsMock.mockResolvedValue(sampleListResponse([loopA]));
+    readMock.mockResolvedValue({
+      pane_id: 'macbook/w3:pX',
+      machine: 'macbook',
+      agent_status: 'idle',
+      terminal_id: 'term_B',
+      provider: 'claude',
+      has_agent: true,
+      agent_session_id: 'sess_B',
+      occupancy_seq: 13,
+      read_at: '2026-12-30T06:25:00Z',
+      text: 'new occupant B output',
+    });
+    paneMock.mockResolvedValue({
+      pane_id: 'macbook/w3:pX',
+      machine: 'macbook',
+      workspace_id: 'w3',
+      label: 'Herdr',
+      cwd: '/dev',
+      agent_status: 'idle',
+      terminal_id: 'term_B',
+      provider: 'claude',
+      has_agent: true,
+      agent_session_id: 'sess_B',
+      occupancy_seq: 13,
+    });
+
+    app.setFleet(fleetWithOccupantB);
+    app.tab = 'inbox';
+    render(App);
+    await flush();
+
+    // Jump from loop A into TaskDetail session view
+    await fireEvent.click(screen.getByTestId('loop-open-target-btn'));
+    await flush();
+
+    // TaskDetail MUST detect occupant A -> occupant B conflict and lock the composer!
+    const input = screen.getByPlaceholderText(/Pane occupant changed/i) as HTMLTextAreaElement;
+    expect(input.disabled).toBe(true);
+  });
+
+  it('P0.2B: historical loop metadata cannot establish a verified live task binding in TaskDetail', async () => {
+    const loopForTask = makeLoop({
+      id: 302,
+      task_id: 390,
+      project_id: 3,
+      bridge_pane_id: 'macbook/w3:pX',
+      terminal_id: 'term_hist',
+      agent_session_id: 'sess_hist',
+      occupancy_seq: 1,
+      guard: {
+        expected_terminal_id: 'term_hist',
+        expected_provider: 'claude',
+        expected_agent_session_id: 'sess_hist',
+        expected_occupancy_seq: 1,
+      },
+    });
+
+    // Fleet is active and has NO verified pane linked to task #390 (pane exists unlinked)
+    const fleetWithoutTaskBinding: FleetResponse = {
+      generated_at: '2026-12-30T06:25:00Z',
+      totals: { working: 0, blocked: 0, queued: 0, open_loops: 1 },
+      machines: [{ machine: 'macbook', reachable: true }],
+      projects: [
+        {
+          id: 3,
+          name: 'Herdr reliability',
+          status: 'active',
+          created_at: '2026-12-01T00:00:00Z',
+          updated_at: '2026-12-30T06:25:00Z',
+          panes: [],
+          unlinked_running_tasks: [
+            {
+              id: 390,
+              project_id: 3,
+              title: 'Unlinked running task',
+              status: 'running',
+              session_ref: 'macbook:w3:pX',
+              result_summary: '',
+              created_at: '2026-12-30T05:00:00Z',
+              updated_at: '2026-12-30T06:00:00Z',
+              reason: 'no_verified_live_pane',
+            },
+          ],
+        },
+      ],
+      unsorted_workspaces: [],
+    };
+    taskMock.mockResolvedValue({
+      id: 390,
+      project_id: 3,
+      title: 'Unlinked running task',
+      status: 'running',
+      session_ref: 'macbook:w3:pX',
+      result_summary: '',
+      created_at: '2026-12-30T05:00:00Z',
+      updated_at: '2026-12-30T06:00:00Z',
+      events: [],
+    });
+    fleetMock.mockResolvedValue(fleetWithoutTaskBinding);
+    listLoopsMock.mockResolvedValue(sampleListResponse([loopForTask]));
+
+    app.setFleet(fleetWithoutTaskBinding);
+    app.tab = 'inbox';
+    render(App);
+    await flush();
+
+    await fireEvent.click(screen.getByTestId('loop-open-target-btn'));
+    await flush();
+
+    // Must remain read-only (no active composer for an unverified/unlinked task!)
+    expect(screen.queryByPlaceholderText(/Message this session/i)).toBeNull();
+  });
+
+  it('P1.1: switching hubs clears stale cards with identical IDs/versions and revokes old tokens on the original hub', async () => {
+    const hubALoop = makeLoop({ id: 12, version: 1, headline: 'Hub A Loop #12' });
+    const hubBLoop = makeLoop({ id: 12, version: 1, headline: 'Hub B Loop #12' });
+
+    app.settings = { ...app.settings, bridgeUrl: 'http://hub-a.local:17988', token: 'tok-a' };
+
+    listLoopsMock.mockImplementation(async (s: { bridgeUrl: string }) => {
+      if (s.bridgeUrl === 'http://hub-b.local:17988') {
+        return sampleListResponse([hubBLoop]);
+      }
+      return sampleListResponse([hubALoop]);
+    });
+    confirmLoopMock.mockResolvedValueOnce({
+      token: 'tok_hub_a',
+      loop_id: 12,
+      loop_version: 1,
+      action_id: 'ship',
+      expires_at: '2026-12-30T06:30:00Z',
+    });
+
+    render(Inbox);
+    await flush();
+    expect(screen.getByText('Hub A Loop #12')).toBeTruthy();
+
+    // Open confirmation on Hub A
+    const shipBtn = screen
+      .getAllByTestId('loop-suggested-action')
+      .find((b) => b.getAttribute('data-action-id') === 'ship');
+    await fireEvent.click(shipBtn!);
+    await flush();
+    expect(screen.getByTestId('loop-confirm-sheet')).toBeTruthy();
+
+    // Switch settings to Hub B
+    await app.updateSettings({ bridgeUrl: 'http://hub-b.local:17988', token: 'tok-b' });
+    await flush();
+
+    // Old confirmation MUST be revoked against Hub A (original connection), NOT Hub B!
+    expect(revokeConfirmMock).toHaveBeenCalledTimes(1);
+    expect(revokeConfirmMock).toHaveBeenCalledWith(
+      expect.objectContaining({ bridgeUrl: 'http://hub-a.local:17988', token: 'tok-a' }),
+      12,
+      expect.objectContaining({ token: 'tok_hub_a' })
+    );
+    expect(screen.queryByTestId('loop-confirm-sheet')).toBeNull();
+    expect(screen.queryByText('Hub A Loop #12')).toBeNull();
+    expect(screen.getByText('Hub B Loop #12')).toBeTruthy();
+  });
+
+  it('P1.3: drops stale pagination responses after switching projects or statuses', async () => {
+    const projALoop1 = makeLoop({
+      id: 401,
+      project_id: 3,
+      project_name: 'Project A',
+      headline: 'Project A Page 1',
+    });
+    const projALoop2 = makeLoop({
+      id: 402,
+      project_id: 3,
+      project_name: 'Project A',
+      headline: 'Project A Stale Page 2',
+    });
+    const projBLoop1 = makeLoop({
+      id: 501,
+      project_id: 9,
+      project_name: 'Project B',
+      headline: 'Project B Page 1',
+    });
+
+    const stalePage2 = deferred<LoopListResponse>();
+    listLoopsMock.mockImplementation(async (_s: unknown, opts: Record<string, unknown> = {}) => {
+      if (opts.cursor === 'cursor_a_2') return stalePage2.promise;
+      if (opts.project_id === 9) {
+        return sampleListResponse([projBLoop1], { total_open: 1, next_cursor: null });
+      }
+      if (opts.project_id === 3) {
+        return sampleListResponse([projALoop1], { total_open: 2, next_cursor: 'cursor_a_2' });
+      }
+      return sampleListResponse([projALoop1, projBLoop1], {
+        total_open: 3,
+        next_cursor: 'cursor_a_2',
+      });
+    });
+
+    render(Inbox);
+    await flush();
+
+    // Start Load More for current scope, then switch to Project B BEFORE page 2 resolves
+    await fireEvent.click(screen.getByTestId('inbox-load-more'));
+    const projBPill = screen
+      .getAllByTestId('inbox-project-pill')
+      .find((el) => el.getAttribute('data-project-id') === '9');
+    await fireEvent.click(projBPill!);
+    await flush();
+
+    expect(screen.getByText('Project B Page 1')).toBeTruthy();
+
+    // Delayed Page 2 arrives for previous scope — MUST be ignored!
+    stalePage2.resolve(
+      sampleListResponse([projALoop2], { total_open: 99, next_cursor: 'cursor_stale_3' })
+    );
+    await flush();
+
+    expect(screen.queryByText('Project A Stale Page 2')).toBeNull();
+    expect(screen.getAllByTestId('loop-card')).toHaveLength(1);
+    expect(screen.queryByTestId('inbox-load-more')).toBeNull();
+  });
+
+  it('P1.2: executes a suggested snooze action containing only absolute `until` without substituting 60m', async () => {
+    const loop = makeLoop({
+      id: 601,
+      version: 2,
+      suggested_actions: [
+        {
+          id: 'tmrw',
+          label: 'Until Tomorrow',
+          type: 'snooze',
+          payload: { until: '2026-12-31T18:00:00Z' },
+        },
+      ],
+    });
+    listLoopsMock.mockResolvedValue(sampleListResponse([loop]));
+    snoozeLoopMock.mockResolvedValue({
+      ok: true,
+      loop: { ...loop, state: 'snoozed', effective_state: 'snoozed', snooze_until: '2026-12-31T18:00:00Z', version: 3 },
+    });
+
+    render(Inbox);
+    await flush();
+
+    await fireEvent.click(screen.getByTestId('loop-suggested-action'));
+    await flush();
+
+    expect(snoozeLoopMock).toHaveBeenCalledWith(
+      expect.anything(),
+      601,
+      expect.objectContaining({
+        expected_version: 2,
+        until: '2026-12-31T18:00:00Z',
+      })
+    );
+    const sentBody = snoozeLoopMock.mock.calls[0][2] as Record<string, unknown>;
+    expect(sentBody).not.toHaveProperty('minutes');
+  });
+
+  it('P1.4: displays complete verbatim payload for confirmed ledger actions (absolute snooze & resolve note) with ledger-only note', async () => {
+    const loop = makeLoop({
+      id: 701,
+      version: 4,
+      suggested_actions: [
+        {
+          id: 'defer_abs',
+          label: 'Defer Until Jan 2',
+          type: 'snooze',
+          confirm: true,
+          payload: { until: '2027-01-02T15:00:00Z' },
+        },
+        {
+          id: 'close_note',
+          label: 'Close with Note',
+          type: 'resolve',
+          requires_confirmation: true,
+          payload: { note: 'Verified manually on staging cluster #4' },
+        },
+      ],
+    });
+    listLoopsMock.mockResolvedValue(sampleListResponse([loop]));
+    confirmLoopMock
+      .mockResolvedValueOnce({
+        token: 'tok_ledger_1',
+        loop_id: 701,
+        loop_version: 4,
+        action_id: 'defer_abs',
+        expires_at: '2026-12-30T06:30:00Z',
+      })
+      .mockResolvedValueOnce({
+        token: 'tok_ledger_2',
+        loop_id: 701,
+        loop_version: 4,
+        action_id: 'close_note',
+        expires_at: '2026-12-30T06:30:00Z',
+      });
+
+    render(Inbox);
+    await flush();
+
+    // Confirmed absolute snooze shows full ISO timestamp and ledger-only guard note
+    const deferBtn = screen
+      .getAllByTestId('loop-suggested-action')
+      .find((b) => b.getAttribute('data-action-id') === 'defer_abs');
+    await fireEvent.click(deferBtn!);
+    await flush();
+
+    expect(screen.getByTestId('confirm-verbatim-payload').textContent).toContain(
+      '2027-01-02T15:00:00Z'
+    );
+    expect(screen.getByTestId('confirm-guard-note').textContent).toMatch(/Ledger-only action/i);
+
+    await fireEvent.click(screen.getByTestId('confirm-cancel-btn'));
+    await flush();
+
+    // Confirmed resolve with note shows full resolution note verbatim
+    const closeBtn = screen
+      .getAllByTestId('loop-suggested-action')
+      .find((b) => b.getAttribute('data-action-id') === 'close_note');
+    await fireEvent.click(closeBtn!);
+    await flush();
+
+    expect(screen.getByTestId('confirm-verbatim-payload').textContent).toContain(
+      'Verified manually on staging cluster #4'
+    );
+  });
+
+  it('P1.5: hides prompt buttons for a fully guarded socket-only remote linked task while keeping keys and safe controls', async () => {
+    const socketLoop = makeLoop({
+      id: 801,
+      task_id: 390,
+      machine: 'mini',
+      machine_transport: 'socket',
+      guard_complete: true,
+      suggested_actions: [
+        { id: 'ship', label: 'Ship It', type: 'prompt', payload: { text: 'Merge now' } },
+        { id: 'abort', label: 'Interrupt', type: 'keys', payload: { keys: ['Escape'] } },
+      ],
+    });
+    listLoopsMock.mockResolvedValue(sampleListResponse([socketLoop]));
+
+    render(Inbox);
+    await flush();
+
+    const actions = screen.getAllByTestId('loop-suggested-action');
+    expect(actions.map((a) => a.getAttribute('data-action-id'))).toEqual(['abort']);
+    expect(screen.getByTestId('socket-remote-prompt-note').textContent).toMatch(
+      /socket-only remote machine/i
+    );
+    expect(screen.getByTestId('loop-resolve-btn')).toBeTruthy();
+  });
+
+  it('P2.3: treats empty or explicitly unsuccessful execution responses as errors rather than claiming "Sent"', async () => {
+    const loop = makeLoop({ id: 901, version: 2 });
+    listLoopsMock.mockResolvedValue(sampleListResponse([loop]));
+    confirmLoopMock
+      .mockResolvedValueOnce({
+        token: 'tok_empty_1',
+        loop_id: 901,
+        loop_version: 2,
+        action_id: 'ship',
+        expires_at: '2026-12-30T06:30:00Z',
+      })
+      .mockResolvedValueOnce({
+        token: 'tok_false_2',
+        loop_id: 901,
+        loop_version: 2,
+        action_id: 'ship',
+        expires_at: '2026-12-30T06:30:00Z',
+      });
+    executeLoopMock
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ ok: false, error: 'claim_rejected' });
+
+    render(Inbox);
+    await flush();
+
+    const shipBtn = screen
+      .getAllByTestId('loop-suggested-action')
+      .find((b) => b.getAttribute('data-action-id') === 'ship');
+
+    // Case 1: empty (undefined) execution response
+    await fireEvent.click(shipBtn!);
+    await flush();
+    await fireEvent.click(screen.getByTestId('confirm-execute-btn'));
+    await flush();
+
+    expect(screen.getByTestId('confirm-error').textContent).toMatch(/did not confirm success/i);
+    expect(app.toast?.text).not.toMatch(/^Sent /);
+    // Cancel revokes token since server didn't confirm consumption
+    await fireEvent.click(screen.getByTestId('confirm-cancel-btn'));
+    await flush();
+    expect(revokeConfirmMock).toHaveBeenCalledWith(
+      expect.anything(),
+      901,
+      expect.objectContaining({ token: 'tok_empty_1' })
+    );
+
+    // Case 2: explicit { ok: false, error: 'claim_rejected' } response
+    await fireEvent.click(shipBtn!);
+    await flush();
+    await fireEvent.click(screen.getByTestId('confirm-execute-btn'));
+    await flush();
+
+    expect(screen.getByTestId('confirm-error').textContent).toContain('claim_rejected');
+    expect(app.toast?.text).not.toMatch(/^Sent /);
   });
 });

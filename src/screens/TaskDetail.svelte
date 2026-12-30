@@ -81,6 +81,8 @@
   let {
     taskId,
     paneId,
+    expectedPaneId,
+    expectedOccupant,
     paneMeta,
     unlinked = false,
     onBack,
@@ -88,6 +90,10 @@
   }: {
     taskId?: number;
     paneId?: string;
+    /** Intended pane destination from an Open Loop (never activates sessionOnly or fabricates live binding). */
+    expectedPaneId?: string;
+    /** Authoritative expected occupant snapshot from an Open Loop (Audit P0.2). */
+    expectedOccupant?: PaneOccupant;
     paneMeta?: FleetPane;
     /** Explicit flag from Fleet/ProjectDetail for unlinked running tasks (Audit B2). */
     unlinked?: boolean;
@@ -206,7 +212,7 @@
     paneId ??
       (verifiedTaskPane
         ? verifiedTaskPane.bridge_pane_id
-        : paneIdForRef(task?.session_ref, app.machineNames))
+        : expectedPaneId ?? paneIdForRef(task?.session_ref, app.machineNames))
   );
   /**
    * Which machine this session is on, shown when it is not this laptop.
@@ -216,14 +222,16 @@
       ? machineForPaneId(paneId)
       : verifiedTaskPane
         ? machineForPaneId(verifiedTaskPane.bridge_pane_id)
-        : machineForRef(task?.session_ref, app.machineNames)
+        : expectedPaneId
+          ? machineForPaneId(expectedPaneId)
+          : machineForRef(task?.session_ref, app.machineNames)
   );
   /**
    * True while a `<machine>:<id>` ref has no machine list to resolve against.
    * Verified Fleet panes already carry a bridge-issued `bridge_pane_id`.
    */
   const refPending = $derived(
-    sessionOnly || Boolean(verifiedTaskPane)
+    sessionOnly || Boolean(verifiedTaskPane) || Boolean(expectedPaneId)
       ? false
       : isRefUnresolved(task?.session_ref, app.machineNames)
   );
@@ -533,7 +541,9 @@
   const currentPane = $derived(bridgePaneId ? app.paneIndex.get(bridgePaneId) : undefined);
 
   // Coherent occupant observations from each live source (never blended across different occupants).
-  const initialMetaOccupant = $derived(extractOccupantFromFleetPane(paneMeta));
+  // When opened from an Open Loop, `expectedOccupant` ALWAYS takes precedence as the initial
+  // expected identity so a recycled live Fleet occupant cannot silently replace it (Audit P0.2).
+  const initialMetaOccupant = $derived(expectedOccupant ?? extractOccupantFromFleetPane(paneMeta));
   const observedReadOccupant = $derived(extractOccupantFromRead(lastReadMeta));
   const observedFreshPaneOccupant = $derived(extractOccupantFromPane(freshPaneMeta, 'pane'));
   const observedSyncOccupant = $derived(extractOccupantFromSyncPane(syncPaneMeta));
@@ -552,12 +562,27 @@
 
   /**
    * Pin one coherent occupant identity on entry and lock immediately if ANY live
-   * source later observes a different occupant (Audit B1 & B4).
+   * source later observes a different occupant (Audit B1, B4, & P0.2).
    */
   $effect(() => {
     if (taskIsUnlinked) return;
     const obs = liveObservations();
     const initial = initialMetaOccupant;
+
+    // If opened from a loop naming a specific pane and Fleet now maps the task to a
+    // different pane, lock into read-only conflict mode rather than silently retargeting.
+    if (
+      !sessionOnly &&
+      expectedPaneId &&
+      verifiedTaskPane &&
+      verifiedTaskPane.bridge_pane_id !== expectedPaneId
+    ) {
+      if (!pinnedOccupant && initial) pinnedOccupant = initial;
+      if (!occupantConflict) {
+        occupantConflict = `Task pane changed (${expectedPaneId} -> ${verifiedTaskPane.bridge_pane_id})`;
+      }
+      return;
+    }
 
     if (!pinnedOccupant) {
       if (occupantConflict) return;
@@ -1045,6 +1070,11 @@
     const nextPane = bridgePaneId;
     if (!nextPane) return;
     if (lastActivePaneId && nextPane !== lastActivePaneId) {
+      if (expectedPaneId && nextPane !== expectedPaneId) {
+        occupantConflict = `Task pane changed (${expectedPaneId} -> ${nextPane})`;
+        lastActivePaneId = nextPane;
+        return;
+      }
       pinnedOccupant = null;
       lastReadMeta = null;
       freshPaneMeta = null;

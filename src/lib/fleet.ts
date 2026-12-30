@@ -8,6 +8,7 @@ import type {
   FleetPane,
   FleetProject,
   FleetQueuedJob,
+  FleetResponse,
   FleetWorkspace,
   LoopAction,
   LoopKind,
@@ -566,7 +567,7 @@ export interface PaneOccupant {
   agent_session_id: string | null;
   occupancy_seq?: number;
   has_agent?: boolean;
-  source: 'read' | 'pane' | 'sync' | 'fleet' | 'live';
+  source: 'read' | 'pane' | 'sync' | 'fleet' | 'live' | 'loop';
 }
 
 function normStr(value: string | null | undefined): string {
@@ -945,9 +946,97 @@ export function projectOpenLoopStats(
 }
 
 /**
- * Construct a guarded `FleetPane` descriptor directly from an `OpenLoop`'s
- * authoritative pane snapshot so 1-tap jump into `TaskDetail`/session carries
- * complete occupant guard metadata even before a Fleet poll refreshes.
+ * Extract the authoritative expected occupant identity captured when an Open Loop
+ * was recorded (Audit P0.2). Used as the initial expected occupant when navigating
+ * from Inbox so a recycled live Fleet occupant can never silently replace it.
+ */
+export function extractOccupantFromLoop(loop?: OpenLoop | null): PaneOccupant | null {
+  if (!loop) return null;
+  const guard = loop.guard ?? {};
+  const terminal_id = normStr(guard.expected_terminal_id) || normStr(loop.terminal_id);
+  if (!terminal_id) return null;
+  const provider = normProvider(guard.expected_provider ?? loop.provider);
+  const agent_session_id = normSessionId(
+    guard.expected_agent_session_id ?? loop.agent_session_id
+  );
+  const occupancy_seq = normOccupancySeq(guard.expected_occupancy_seq ?? loop.occupancy_seq);
+  return {
+    terminal_id,
+    provider,
+    agent_session_id,
+    occupancy_seq,
+    has_agent: provider ? provider !== 'shell' : undefined,
+    source: 'loop',
+  };
+}
+
+/**
+ * Capability-aware prompt check for socket-only remote linked tasks (OPEN-LOOPS-SPEC v8 §4.4,
+ * Audit P1.5). Socket-only remotes lack the HTTP runner turn-marker endpoint required for
+ * linked-task follow-up prompts, so `prompt` buttons must be hidden for those loops.
+ */
+export function isLoopPromptSupported(
+  loop: OpenLoop,
+  ctx?: { fleet?: FleetResponse | null; machines?: readonly Machine[] }
+): { supported: boolean; reason?: string } {
+  if (loop.capabilities?.prompt === false) {
+    return {
+      supported: false,
+      reason: 'Prompt actions are unavailable for this loop on its current machine transport.',
+    };
+  }
+  if (loop.task_id == null) return { supported: true };
+
+  const machine = loop.machine?.trim();
+  if (!machine || machine === 'local') return { supported: true };
+
+  const hubMachine = ctx?.fleet?.hub_machine?.trim();
+  if (hubMachine && machine === hubMachine) return { supported: true };
+
+  if (loop.remote_followup_supported === false || loop.machine_transport === 'socket') {
+    return {
+      supported: false,
+      reason: `Prompt actions are hidden for linked tasks on socket-only remote machine "${machine}". Open the session directly to inspect.`,
+    };
+  }
+
+  const fleetMach = ctx?.fleet?.machines?.find(
+    (m) => m.machine === machine || m.config_name === machine
+  );
+  if (fleetMach?.is_hub) return { supported: true };
+  if (
+    fleetMach &&
+    (fleetMach.transport === 'socket' ||
+      (Array.isArray(fleetMach.features) && fleetMach.features.includes('socket_only')))
+  ) {
+    return {
+      supported: false,
+      reason: `Prompt actions are hidden for linked tasks on socket-only remote machine "${machine}". Open the session directly to inspect.`,
+    };
+  }
+
+  const bridgeMach = ctx?.machines?.find((m) => m.name === machine || m.label === machine);
+  if (bridgeMach?.is_hub) return { supported: true };
+  if (
+    bridgeMach &&
+    (bridgeMach.transport === 'socket' ||
+      (Array.isArray(bridgeMach.features) && bridgeMach.features.includes('socket_only')))
+  ) {
+    return {
+      supported: false,
+      reason: `Prompt actions are hidden for linked tasks on socket-only remote machine "${machine}". Open the session directly to inspect.`,
+    };
+  }
+
+  return { supported: true };
+}
+
+/**
+ * Construct display + guard `FleetPane` metadata directly from an `OpenLoop`'s
+ * authoritative pane snapshot.
+ *
+ * Intentionally omits `task` (Audit P0.2): historical loop metadata can NEVER
+ * fabricate a verified current live task-to-pane binding in TaskDetail.
  */
 export function buildFleetPaneFromLoop(loop: OpenLoop): FleetPane | undefined {
   const bridgePaneId = loop.bridge_pane_id?.trim() || '';
@@ -985,15 +1074,5 @@ export function buildFleetPaneFromLoop(loop: OpenLoop): FleetPane | undefined {
               ...(occupancySeq >= 1 ? { expected_occupancy_seq: occupancySeq } : {}),
             }
           : null,
-    ...(loop.task_id != null
-      ? {
-          task: {
-            id: loop.task_id,
-            title: loop.headline,
-            status: loop.task_status ?? 'running',
-            owns_project_id: loop.project_id,
-          },
-        }
-      : {}),
   };
 }

@@ -4,12 +4,13 @@
    *
    * - Ranked P0 -> P3 triage queue backed by GET /projtrack/loops with cursor pagination
    * - Status filters (Open / Snoozed / Resolved / All) + Project filter pills
+   * - Scope & connectionGeneration guards preventing stale pagination or cross-hub mutations
    * - 1-tap safe controls (Snooze 1h/4h/24h, Unsnooze, Resolve, Dismiss, Reopen)
    *   with expected_version optimistic concurrency & client_op_id idempotency
-   * - 2-step verbatim confirmation sheet for guarded pane actions (`prompt` / `keys`):
-   *   POST /projtrack/loops/:id/confirm -> full verbatim payload display ->
-   *   POST /projtrack/loops/:id/action on Confirm, OR
-   *   POST /projtrack/loops/:id/confirm/revoke on Cancel/dismiss
+   * - 2-step verbatim confirmation sheet for ALL confirmation-required actions
+   *   (pane `prompt`/`keys` AND confirmed ledger actions with full payload review):
+   *   POST /projtrack/loops/:id/confirm -> POST /projtrack/loops/:id/action on Confirm, OR
+   *   token-specific POST /projtrack/loops/:id/confirm/revoke on Cancel/dismiss/Back/unmount/replacement/pre-claim failure
    * - Uncertain-delivery reconciliation (POST /projtrack/loops/:id/reconcile)
    * - 1-tap jump into guarded TaskDetail / session view
    * - Live cross-sync with AppShell badge & Fleet project pills
@@ -31,6 +32,7 @@
     isLoopStateChangedError,
     isLoopsUnsupportedError,
     isPaneBlockedDialogError,
+    isSocketRemoteUnsupportedError,
     projtrack,
   } from '../lib/api';
   import {
@@ -39,12 +41,15 @@
     loopRequiresConfirmation,
     sortLoopsForTriage,
   } from '../lib/fleet';
+  import type { Settings } from '../lib/settings';
   import type {
     LoopAction,
     LoopConfirmation,
     LoopListResponse,
     LoopReconcileOutcome,
+    LoopState,
     OpenLoop,
+    SnoozeTarget,
   } from '../lib/types';
   import { onMount } from 'svelte';
 
@@ -74,14 +79,22 @@
     action: LoopAction;
     confirmation: LoopConfirmation;
     clientOpId: string;
+    settingsSnapshot: Settings;
+    connectionGeneration: number;
     submitting: boolean;
-    executed: boolean;
+    /** True once Confirm & Send has been invoked (prevents blind duplicate execution). */
+    submissionAttempted: boolean;
+    /** True ONLY when the server confirmed token consumption (success/uncertain/run created). */
+    tokenConsumed: boolean;
     error: string | null;
   }
 
   let confirmDraft = $state<ConfirmDraft | null>(null);
-  let confirmingActionId = $state<string | null>(null);
-  let revokingTokens = new Set<string>();
+  let destroyed = false;
+  let confirmGen = 0;
+  let loadSeq = 0;
+  let mountedConnGen = app.connectionGeneration;
+  const revokedTokenKeys = new Set<string>();
 
   const p0Count = $derived(
     loops.filter((l) => loopEffectiveState(l) === 'open' && l.priority === 0).length
@@ -112,6 +125,14 @@
       : null
   );
 
+  function currentScopeKey(
+    connGen = app.connectionGeneration,
+    st = statusFilter,
+    pid = projectFilter
+  ): string {
+    return `${connGen}|${st}|${pid ?? 'all'}`;
+  }
+
   function setBusy(loopId: number, value: boolean) {
     if (value) busyLoopIds = { ...busyLoopIds, [loopId]: true };
     else {
@@ -121,9 +142,43 @@
     }
   }
 
-  function applyListResponse(res: LoopListResponse, append: boolean) {
+  /**
+   * Issue at most ONE token-specific POST /projtrack/loops/:id/confirm/revoke
+   * against the exact hub settings that issued the token (Audit P0.1 & P1.1).
+   */
+  function revokeTokenOnce(
+    settingsSnap: Settings,
+    connGen: number,
+    loopId: number,
+    token: string,
+    actionId?: string
+  ): Promise<void> {
+    if (!token) return Promise.resolve();
+    const key = `${connGen}:${loopId}:${token}`;
+    if (revokedTokenKeys.has(key)) return Promise.resolve();
+    revokedTokenKeys.add(key);
+    return projtrack.loops
+      .revokeConfirm(settingsSnap, loopId, {
+        token,
+        ...(actionId ? { action_id: actionId } : {}),
+        actor: 'app',
+      })
+      .then(() => undefined)
+      .catch(() => undefined);
+  }
+
+  function applyListResponse(
+    res: LoopListResponse,
+    opts: {
+      append: boolean;
+      reqStatus: InboxStatusFilter;
+      reqProject: number | null;
+      reqConnGen: number;
+      reqSnapEpoch: number;
+    }
+  ) {
     const incoming = res.loops ?? [];
-    if (append) {
+    if (opts.append) {
       const byId = new Map<number, OpenLoop>();
       for (const item of loops) byId.set(item.id, item);
       for (const item of incoming) byId.set(item.id, item);
@@ -136,46 +191,70 @@
     totalUncertain = res.total_uncertain ?? 0;
     nextCursor = res.next_cursor ?? null;
 
-    // Keep global AppStore snapshot & nav badge synced when viewing unfiltered Open scope.
-    if (projectFilter === null && statusFilter === 'open') {
-      app.setOpenLoopsSnapshot(res, { replaceList: !append });
-      if (append) app.openLoops = loops;
-    } else if (projectFilter === null) {
-      app.setOpenLoopsSnapshot(res, { replaceList: false });
-    } else {
+    // Update global AppStore snapshot strictly using the request's captured scope & epoch (Audit P1.3 & P2.1).
+    if (opts.reqProject === null && opts.reqStatus === 'open') {
+      const applied = app.setOpenLoopsSnapshot(res, {
+        replaceList: !opts.append,
+        expectedEpoch: opts.reqSnapEpoch,
+        expectedConnGen: opts.reqConnGen,
+      });
+      if (applied && opts.append) {
+        app.openLoops = loops;
+      }
+    } else if (opts.reqProject === null) {
+      app.setOpenLoopsSnapshot(res, {
+        replaceList: false,
+        expectedEpoch: opts.reqSnapEpoch,
+        expectedConnGen: opts.reqConnGen,
+      });
+    } else if (opts.reqConnGen === app.connectionGeneration) {
       app.loopsUnsupported = false;
     }
   }
 
-  let fetchSeq = 0;
-
   async function load(quiet = false) {
-    const seq = ++fetchSeq;
+    const reqSeq = ++loadSeq;
+    const reqStatus = statusFilter;
+    const reqProject = projectFilter;
+    const reqConnGen = app.connectionGeneration;
+    const reqScope = currentScopeKey(reqConnGen, reqStatus, reqProject);
+    const reqSettings = { ...app.settings };
+    const reqSnap = app.beginLoopsSnapshot();
+
+    // Preserve expanded pagination window during quiet background refreshes (Audit P1.3).
+    const limit = quiet && loops.length > 50 ? Math.min(200, loops.length) : 50;
+
     if (quiet) refreshing = true;
     else if (loops.length === 0) loading = true;
 
     try {
-      const res = await projtrack.loops.list(app.settings, {
-        state: statusFilter,
-        ...(projectFilter !== null ? { project_id: projectFilter } : {}),
-        limit: 50,
+      const res = await projtrack.loops.list(reqSettings, {
+        state: reqStatus,
+        ...(reqProject !== null ? { project_id: reqProject } : {}),
+        limit,
       });
-      if (seq !== fetchSeq) return;
-      applyListResponse(res, false);
+      if (destroyed || reqSeq !== loadSeq || reqScope !== currentScopeKey()) return;
+      applyListResponse(res, {
+        append: false,
+        reqStatus,
+        reqProject,
+        reqConnGen,
+        reqSnapEpoch: reqSnap.epoch,
+      });
       error = null;
       app.noteSuccess();
     } catch (e) {
-      if (seq !== fetchSeq) return;
+      if (destroyed || reqSeq !== loadSeq || reqScope !== currentScopeKey()) return;
       if (isLoopsUnsupportedError(e)) {
-        app.enableLoopsUnsupported();
+        app.enableLoopsUnsupported(reqConnGen);
         loops = [];
         error = null;
         return;
       }
-      error = apiFailureText(`projtrack at ${app.settings.bridgeUrl}`, e, !!app.settings.token);
+      error = apiFailureText(`projtrack at ${reqSettings.bridgeUrl}`, e, !!reqSettings.token);
       app.noteFailure();
     } finally {
-      if (seq === fetchSeq) {
+      if (reqSeq === loadSeq && reqConnGen === app.connectionGeneration) {
         loading = false;
         refreshing = false;
       }
@@ -184,54 +263,88 @@
 
   async function loadMore() {
     if (!nextCursor || loadingMore) return;
+    const reqSeq = loadSeq;
+    const reqStatus = statusFilter;
+    const reqProject = projectFilter;
+    const reqConnGen = app.connectionGeneration;
+    const reqScope = currentScopeKey(reqConnGen, reqStatus, reqProject);
+    const reqSettings = { ...app.settings };
+    const reqCursor = nextCursor;
+    const reqSnap = app.beginLoopsSnapshot();
+
     loadingMore = true;
     try {
-      const res = await projtrack.loops.list(app.settings, {
-        state: statusFilter,
-        ...(projectFilter !== null ? { project_id: projectFilter } : {}),
-        cursor: nextCursor,
+      const res = await projtrack.loops.list(reqSettings, {
+        state: reqStatus,
+        ...(reqProject !== null ? { project_id: reqProject } : {}),
+        cursor: reqCursor,
         limit: 50,
       });
-      applyListResponse(res, true);
+      // Reject stale pagination responses if filters, scope, or hub changed in flight (Audit P1.3).
+      if (destroyed || reqSeq !== loadSeq || reqScope !== currentScopeKey()) return;
+      applyListResponse(res, {
+        append: true,
+        reqStatus,
+        reqProject,
+        reqConnGen,
+        reqSnapEpoch: reqSnap.epoch,
+      });
       error = null;
     } catch (e) {
+      if (destroyed || reqSeq !== loadSeq || reqScope !== currentScopeKey()) return;
       app.showToast(e instanceof Error ? e.message : 'Could not load more loops', 'alert');
     } finally {
-      loadingMore = false;
+      if (reqSeq === loadSeq && reqScope === currentScopeKey()) {
+        loadingMore = false;
+      }
     }
   }
 
-  async function syncGlobalOpenLoopsAndFleet() {
+  async function syncGlobalOpenLoopsAndFleet(expectedConnGen = app.connectionGeneration) {
+    if (destroyed || expectedConnGen !== app.connectionGeneration) return;
+    const reqSettings = { ...app.settings };
     // Refresh global unfiltered open loops when currently on another filter/project so badge stays exact.
     if (projectFilter !== null || statusFilter !== 'open') {
+      const snap = app.beginLoopsSnapshot();
       try {
-        const snap = await projtrack.loops.list(app.settings, { state: 'open', limit: 50 });
-        app.setOpenLoopsSnapshot(snap);
+        const res = await projtrack.loops.list(reqSettings, { state: 'open', limit: 50 });
+        app.setOpenLoopsSnapshot(res, {
+          expectedEpoch: snap.epoch,
+          expectedConnGen,
+        });
       } catch {
         // Best-effort badge refresh
       }
     }
-    if (app.fleet && !app.fleetLegacyFallback && typeof projtrack.fleet === 'function') {
+    if (
+      expectedConnGen === app.connectionGeneration &&
+      app.fleet &&
+      !app.fleetLegacyFallback &&
+      typeof projtrack.fleet === 'function'
+    ) {
       try {
-        const freshFleet = await projtrack.fleet(app.settings);
-        app.setFleet(freshFleet);
+        const freshFleet = await projtrack.fleet(reqSettings);
+        if (expectedConnGen === app.connectionGeneration) {
+          app.setFleet(freshFleet);
+        }
       } catch {
         // Best-effort Fleet cross-sync
       }
     }
   }
 
-  function handleMutationError(err: unknown, fallback: string) {
+  function handleMutationError(err: unknown, fallback: string, reqConnGen: number) {
+    if (destroyed || reqConnGen !== app.connectionGeneration) return;
     if (isLoopStateChangedError(err)) {
       app.showToast('Loop changed elsewhere — refreshing latest state', 'alert');
       void load(true);
-      void syncGlobalOpenLoopsAndFleet();
+      void syncGlobalOpenLoopsAndFleet(reqConnGen);
       return;
     }
     if (isDeliveryUncertainError(err)) {
       app.showToast('Delivery uncertain — reconcile required before editing', 'alert');
       void load(true);
-      void syncGlobalOpenLoopsAndFleet();
+      void syncGlobalOpenLoopsAndFleet(reqConnGen);
       return;
     }
     if (isActionInFlightError(err)) {
@@ -239,11 +352,26 @@
       void load(true);
       return;
     }
+    if (isSocketRemoteUnsupportedError(err)) {
+      app.showToast(
+        'Prompt actions are unavailable for linked tasks on socket-only remote machines.',
+        'alert'
+      );
+      return;
+    }
     app.showToast(err instanceof Error ? err.message : fallback, 'alert');
   }
 
-  function applyLocalLoopUpdate(updated: OpenLoop) {
-    app.applyLoopMutation(updated);
+  function applyLocalLoopUpdate(
+    updated: OpenLoop,
+    opts: { prevStateHint?: LoopState; prevUncertainHint?: boolean; reqConnGen: number }
+  ) {
+    if (destroyed || opts.reqConnGen !== app.connectionGeneration) return;
+    app.applyLoopMutation(updated, {
+      prevStateHint: opts.prevStateHint,
+      prevUncertainHint: opts.prevUncertainHint,
+      expectedConnGen: opts.reqConnGen,
+    });
     const st = loopEffectiveState(updated);
     const belongsInView =
       (statusFilter === 'all' ||
@@ -260,125 +388,184 @@
     }
   }
 
-  async function handleSnooze(loop: OpenLoop, minutes: number) {
+  function normalizeSnoozeTarget(target: number | SnoozeTarget): SnoozeTarget | null {
+    if (typeof target === 'number') {
+      return Number.isFinite(target) && target > 0 ? { minutes: Math.round(target) } : null;
+    }
+    if ('until' in target && typeof target.until === 'string') {
+      const trimmed = target.until.trim();
+      if (!trimmed || Number.isNaN(Date.parse(trimmed))) return null;
+      return { until: trimmed };
+    }
+    if ('minutes' in target && typeof target.minutes === 'number') {
+      return Number.isFinite(target.minutes) && target.minutes > 0
+        ? { minutes: Math.round(target.minutes) }
+        : null;
+    }
+    return null;
+  }
+
+  async function handleSnooze(loop: OpenLoop, target: number | SnoozeTarget) {
+    const reqConnGen = app.connectionGeneration;
+    const reqSettings = { ...app.settings };
+    const normalized = normalizeSnoozeTarget(target);
+    if (!normalized) {
+      app.showToast('Invalid snooze duration or timestamp', 'alert');
+      return;
+    }
+    const prevStateHint = loopEffectiveState(loop);
+    const prevUncertainHint = loop.active_run?.status === 'unknown';
     setBusy(loop.id, true);
     try {
-      const res = await projtrack.loops.snooze(app.settings, loop.id, {
+      const res = await projtrack.loops.snooze(reqSettings, loop.id, {
         expected_version: loop.version,
-        minutes,
+        ...normalized,
         client_op_id: generateClientOpId('loop_snooze'),
       });
-      if (res?.loop) applyLocalLoopUpdate(res.loop);
-      const label = minutes >= 60 ? `${Math.round(minutes / 60)}h` : `${minutes}m`;
-      app.showToast(`Snoozed for ${label}`);
+      if (destroyed || reqConnGen !== app.connectionGeneration) return;
+      if (res?.loop) applyLocalLoopUpdate(res.loop, { prevStateHint, prevUncertainHint, reqConnGen });
+      if ('until' in normalized && normalized.until) {
+        app.showToast(`Snoozed until ${normalized.until}`);
+      } else if ('minutes' in normalized && normalized.minutes !== undefined) {
+        const label =
+          normalized.minutes >= 60
+            ? `${Math.round(normalized.minutes / 60)}h`
+            : `${normalized.minutes}m`;
+        app.showToast(`Snoozed for ${label}`);
+      }
       await load(true);
-      void syncGlobalOpenLoopsAndFleet();
+      void syncGlobalOpenLoopsAndFleet(reqConnGen);
     } catch (e) {
-      handleMutationError(e, 'Could not snooze loop');
+      handleMutationError(e, 'Could not snooze loop', reqConnGen);
     } finally {
-      setBusy(loop.id, false);
+      if (reqConnGen === app.connectionGeneration) setBusy(loop.id, false);
     }
   }
 
   async function handleUnsnooze(loop: OpenLoop) {
+    const reqConnGen = app.connectionGeneration;
+    const reqSettings = { ...app.settings };
+    const prevStateHint = loopEffectiveState(loop);
+    const prevUncertainHint = loop.active_run?.status === 'unknown';
     setBusy(loop.id, true);
     try {
-      const res = await projtrack.loops.unsnooze(app.settings, loop.id, {
+      const res = await projtrack.loops.unsnooze(reqSettings, loop.id, {
         expected_version: loop.version,
         client_op_id: generateClientOpId('loop_unsnooze'),
       });
-      if (res?.loop) applyLocalLoopUpdate(res.loop);
+      if (destroyed || reqConnGen !== app.connectionGeneration) return;
+      if (res?.loop) applyLocalLoopUpdate(res.loop, { prevStateHint, prevUncertainHint, reqConnGen });
       app.showToast('Loop unsnoozed');
       await load(true);
-      void syncGlobalOpenLoopsAndFleet();
+      void syncGlobalOpenLoopsAndFleet(reqConnGen);
     } catch (e) {
-      handleMutationError(e, 'Could not unsnooze loop');
+      handleMutationError(e, 'Could not unsnooze loop', reqConnGen);
     } finally {
-      setBusy(loop.id, false);
+      if (reqConnGen === app.connectionGeneration) setBusy(loop.id, false);
     }
   }
 
   async function handleResolve(loop: OpenLoop, note?: string) {
+    const reqConnGen = app.connectionGeneration;
+    const reqSettings = { ...app.settings };
+    const prevStateHint = loopEffectiveState(loop);
+    const prevUncertainHint = loop.active_run?.status === 'unknown';
     setBusy(loop.id, true);
     try {
-      const res = await projtrack.loops.resolve(app.settings, loop.id, {
+      const res = await projtrack.loops.resolve(reqSettings, loop.id, {
         expected_version: loop.version,
         ...(note ? { note } : {}),
         client_op_id: generateClientOpId('loop_resolve'),
       });
-      if (res?.loop) applyLocalLoopUpdate(res.loop);
+      if (destroyed || reqConnGen !== app.connectionGeneration) return;
+      if (res?.loop) applyLocalLoopUpdate(res.loop, { prevStateHint, prevUncertainHint, reqConnGen });
       app.showToast('Loop resolved');
       await load(true);
-      void syncGlobalOpenLoopsAndFleet();
+      void syncGlobalOpenLoopsAndFleet(reqConnGen);
     } catch (e) {
-      handleMutationError(e, 'Could not resolve loop');
+      handleMutationError(e, 'Could not resolve loop', reqConnGen);
     } finally {
-      setBusy(loop.id, false);
+      if (reqConnGen === app.connectionGeneration) setBusy(loop.id, false);
     }
   }
 
   async function handleDismiss(loop: OpenLoop, note?: string) {
+    const reqConnGen = app.connectionGeneration;
+    const reqSettings = { ...app.settings };
+    const prevStateHint = loopEffectiveState(loop);
+    const prevUncertainHint = loop.active_run?.status === 'unknown';
     setBusy(loop.id, true);
     try {
-      const res = await projtrack.loops.dismiss(app.settings, loop.id, {
+      const res = await projtrack.loops.dismiss(reqSettings, loop.id, {
         expected_version: loop.version,
         ...(note ? { note } : {}),
         client_op_id: generateClientOpId('loop_dismiss'),
       });
-      if (res?.loop) applyLocalLoopUpdate(res.loop);
+      if (destroyed || reqConnGen !== app.connectionGeneration) return;
+      if (res?.loop) applyLocalLoopUpdate(res.loop, { prevStateHint, prevUncertainHint, reqConnGen });
       app.showToast('Loop dismissed');
       await load(true);
-      void syncGlobalOpenLoopsAndFleet();
+      void syncGlobalOpenLoopsAndFleet(reqConnGen);
     } catch (e) {
-      handleMutationError(e, 'Could not dismiss loop');
+      handleMutationError(e, 'Could not dismiss loop', reqConnGen);
     } finally {
-      setBusy(loop.id, false);
+      if (reqConnGen === app.connectionGeneration) setBusy(loop.id, false);
     }
   }
 
   async function handleReopen(loop: OpenLoop) {
+    const reqConnGen = app.connectionGeneration;
+    const reqSettings = { ...app.settings };
+    const prevStateHint = loopEffectiveState(loop);
+    const prevUncertainHint = loop.active_run?.status === 'unknown';
     setBusy(loop.id, true);
     try {
-      const res = await projtrack.loops.reopen(app.settings, loop.id, {
+      const res = await projtrack.loops.reopen(reqSettings, loop.id, {
         expected_version: loop.version,
         client_op_id: generateClientOpId('loop_reopen'),
       });
-      if (res?.loop) applyLocalLoopUpdate(res.loop);
+      if (destroyed || reqConnGen !== app.connectionGeneration) return;
+      if (res?.loop) applyLocalLoopUpdate(res.loop, { prevStateHint, prevUncertainHint, reqConnGen });
       app.showToast('Loop reopened');
       await load(true);
-      void syncGlobalOpenLoopsAndFleet();
+      void syncGlobalOpenLoopsAndFleet(reqConnGen);
     } catch (e) {
-      handleMutationError(e, 'Could not reopen loop');
+      handleMutationError(e, 'Could not reopen loop', reqConnGen);
     } finally {
-      setBusy(loop.id, false);
+      if (reqConnGen === app.connectionGeneration) setBusy(loop.id, false);
     }
   }
 
   async function handleReconcile(loop: OpenLoop, outcome: LoopReconcileOutcome) {
+    const reqConnGen = app.connectionGeneration;
+    const reqSettings = { ...app.settings };
     const runId = loop.active_run?.id;
     if (!runId) {
       app.showToast('No uncertain run found to reconcile', 'alert');
       void load(true);
       return;
     }
+    const prevStateHint = loopEffectiveState(loop);
+    const prevUncertainHint = loop.active_run?.status === 'unknown';
     setBusy(loop.id, true);
     try {
-      const res = await projtrack.loops.reconcile(app.settings, loop.id, {
+      const res = await projtrack.loops.reconcile(reqSettings, loop.id, {
         expected_version: loop.version,
         run_id: runId,
         outcome,
         client_op_id: generateClientOpId('loop_reconcile'),
       });
-      if (res?.loop) applyLocalLoopUpdate(res.loop);
+      if (destroyed || reqConnGen !== app.connectionGeneration) return;
+      if (res?.loop) applyLocalLoopUpdate(res.loop, { prevStateHint, prevUncertainHint, reqConnGen });
       app.showToast(
         outcome === 'delivered' ? 'Marked as delivered' : 'Reconciled — ready to retry'
       );
       await load(true);
-      void syncGlobalOpenLoopsAndFleet();
+      void syncGlobalOpenLoopsAndFleet(reqConnGen);
     } catch (e) {
-      handleMutationError(e, 'Could not reconcile delivery');
+      handleMutationError(e, 'Could not reconcile delivery', reqConnGen);
     } finally {
-      setBusy(loop.id, false);
+      if (reqConnGen === app.connectionGeneration) setBusy(loop.id, false);
     }
   }
 
@@ -397,121 +584,218 @@
         return;
       }
       if (action.type === 'snooze') {
-        await handleSnooze(loop, action.payload?.minutes ?? 60);
+        // Forward discriminated minutes OR absolute `until` payload unchanged (Audit P1.2).
+        await handleSnooze(loop, action.payload);
         return;
       }
     }
 
-    // 2-step confirmation flow (OPEN-LOOPS-SPEC v8 §3.5, §4.3):
-    // Step 1: POST /projtrack/loops/:id/confirm -> display FULL verbatim payload.
-    const key = `${loop.id}:${action.id}`;
-    if (confirmingActionId === key) return;
-    confirmingActionId = key;
+    // 2-step confirmation flow (OPEN-LOOPS-SPEC v8 §3.5, §4.3, Audit P0.1):
+    // Revoke any currently open draft before replacing it, and serialize via monotonic confirmGen
+    // so late/stale/abandoned /confirm responses ALWAYS revoke their tokens immediately.
+    if (confirmDraft) {
+      const oldDraft = confirmDraft;
+      confirmDraft = null;
+      if (!oldDraft.tokenConsumed) {
+        void revokeTokenOnce(
+          oldDraft.settingsSnapshot,
+          oldDraft.connectionGeneration,
+          oldDraft.loop.id,
+          oldDraft.confirmation.token,
+          oldDraft.action.id
+        );
+      }
+    }
+
+    const reqGen = ++confirmGen;
+    const reqConnGen = app.connectionGeneration;
+    const reqSettings = { ...app.settings };
     setBusy(loop.id, true);
+
     try {
-      const confirmation = await projtrack.loops.confirm(app.settings, loop.id, {
+      const confirmation = await projtrack.loops.confirm(reqSettings, loop.id, {
         expected_version: loop.version,
         action_id: action.id,
         actor: 'app',
       });
+      if (destroyed || reqGen !== confirmGen || reqConnGen !== app.connectionGeneration) {
+        // Superseded by another request, component unmounted, or hub switched: revoke immediately!
+        void revokeTokenOnce(reqSettings, reqConnGen, loop.id, confirmation.token, action.id);
+        return;
+      }
       confirmDraft = {
         loop,
         action,
         confirmation,
         clientOpId: generateClientOpId('loop_action'),
+        settingsSnapshot: reqSettings,
+        connectionGeneration: reqConnGen,
         submitting: false,
-        executed: false,
+        submissionAttempted: false,
+        tokenConsumed: false,
         error: null,
       };
     } catch (e) {
-      handleMutationError(e, 'Could not prepare confirmation');
+      if (destroyed || reqGen !== confirmGen || reqConnGen !== app.connectionGeneration) return;
+      handleMutationError(e, 'Could not prepare confirmation', reqConnGen);
     } finally {
-      confirmingActionId = null;
-      setBusy(loop.id, false);
+      if (reqConnGen === app.connectionGeneration) setBusy(loop.id, false);
     }
   }
 
   async function cancelConfirmation() {
     const draft = confirmDraft;
-    if (!draft || draft.submitting) return;
-    confirmDraft = null;
-    if (draft.executed) return;
-    const token = draft.confirmation.token;
-    if (!token || revokingTokens.has(token)) return;
-    revokingTokens.add(token);
-    try {
-      await projtrack.loops.revokeConfirm(app.settings, draft.loop.id, {
-        token,
-        action_id: draft.action.id,
-        actor: 'app',
-      });
-    } catch {
-      // Best-effort revoke on dismiss; token also expires after 120s server-side.
-    } finally {
-      revokingTokens.delete(token);
+    if (!draft) {
+      // Also cancel any in-flight /confirm preparation so its late token gets revoked on arrival.
+      confirmGen += 1;
+      return;
     }
+    if (draft.submitting) return;
+    confirmGen += 1;
+    confirmDraft = null;
+    if (draft.tokenConsumed) return;
+    await revokeTokenOnce(
+      draft.settingsSnapshot,
+      draft.connectionGeneration,
+      draft.loop.id,
+      draft.confirmation.token,
+      draft.action.id
+    );
   }
 
   async function executeConfirmedAction() {
     const draft = confirmDraft;
-    if (!draft || draft.submitting) return;
-    confirmDraft = { ...draft, submitting: true, error: null };
+    if (!draft || draft.submitting || draft.submissionAttempted) return;
+    const reqConnGen = draft.connectionGeneration;
+    const reqSettings = draft.settingsSnapshot;
+    const prevStateHint = loopEffectiveState(draft.loop);
+    const prevUncertainHint = draft.loop.active_run?.status === 'unknown';
+
+    confirmDraft = {
+      ...draft,
+      submitting: true,
+      submissionAttempted: true,
+      error: null,
+    };
     setBusy(draft.loop.id, true);
 
     try {
-      const res = await projtrack.loops.execute(app.settings, draft.loop.id, {
+      const res = await projtrack.loops.execute(reqSettings, draft.loop.id, {
         expected_version: draft.loop.version,
         client_op_id: draft.clientOpId,
         action_id: draft.action.id,
         confirmation_token: draft.confirmation.token,
       });
 
-      if (res?.loop) applyLocalLoopUpdate(res.loop);
-
-      if (res?.delivery_uncertain || res?.run?.status === 'unknown') {
-        confirmDraft = { ...draft, submitting: false, executed: true, error: null };
-        confirmDraft = null;
-        app.showToast('Delivery uncertain — inspect pane and reconcile', 'alert');
-        await load(true);
-        void syncGlobalOpenLoopsAndFleet();
+      if (destroyed || reqConnGen !== app.connectionGeneration) {
+        if (!res || typeof res !== 'object' || (res.ok !== true && !res.delivery_uncertain && !res.run)) {
+          void revokeTokenOnce(
+            reqSettings,
+            reqConnGen,
+            draft.loop.id,
+            draft.confirmation.token,
+            draft.action.id
+          );
+        }
         return;
       }
 
-      confirmDraft = { ...draft, submitting: false, executed: true, error: null };
+      if (res && typeof res === 'object' && res.loop) {
+        applyLocalLoopUpdate(res.loop, { prevStateHint, prevUncertainHint, reqConnGen });
+      }
+
+      if (
+        res &&
+        typeof res === 'object' &&
+        (res.delivery_uncertain === true || res.run?.status === 'unknown')
+      ) {
+        confirmDraft = null;
+        app.showToast('Delivery uncertain — inspect pane and reconcile', 'alert');
+        await load(true);
+        void syncGlobalOpenLoopsAndFleet(reqConnGen);
+        return;
+      }
+
+      // Strict execution envelope validation (Audit P2.3): only claim success when `res.ok === true`.
+      if (!res || typeof res !== 'object' || res.ok !== true) {
+        const detail =
+          (res && typeof res === 'object'
+            ? res.error || res.code || res.run?.detail
+            : undefined) ||
+          'Execution did not confirm success — refreshing loop state to verify.';
+        const consumed = Boolean(res && typeof res === 'object' && res.run);
+        confirmDraft = {
+          ...draft,
+          submitting: false,
+          submissionAttempted: true,
+          tokenConsumed: consumed,
+          error: detail,
+        };
+        app.showToast(detail, 'alert');
+        await load(true);
+        void syncGlobalOpenLoopsAndFleet(reqConnGen);
+        return;
+      }
+
       confirmDraft = null;
-      app.showToast(`Sent "${draft.action.label}"`);
+      const isPane = draft.action.type === 'prompt' || draft.action.type === 'keys';
+      app.showToast(isPane ? `Sent "${draft.action.label}"` : `Completed "${draft.action.label}"`);
       await load(true);
-      void syncGlobalOpenLoopsAndFleet();
+      void syncGlobalOpenLoopsAndFleet(reqConnGen);
     } catch (e) {
+      if (destroyed || reqConnGen !== app.connectionGeneration) {
+        if (!isDeliveryUncertainError(e)) {
+          void revokeTokenOnce(
+            reqSettings,
+            reqConnGen,
+            draft.loop.id,
+            draft.confirmation.token,
+            draft.action.id
+          );
+        }
+        return;
+      }
       if (isDeliveryUncertainError(e)) {
         confirmDraft = null;
         app.showToast('Delivery uncertain — inspect pane and reconcile', 'alert');
         await load(true);
-        void syncGlobalOpenLoopsAndFleet();
+        void syncGlobalOpenLoopsAndFleet(reqConnGen);
         return;
       }
       if (isLoopStateChangedError(e)) {
         confirmDraft = null;
+        void revokeTokenOnce(
+          reqSettings,
+          reqConnGen,
+          draft.loop.id,
+          draft.confirmation.token,
+          draft.action.id
+        );
         app.showToast('Loop changed before confirmation completed — refreshed', 'alert');
         await load(true);
-        void syncGlobalOpenLoopsAndFleet();
+        void syncGlobalOpenLoopsAndFleet(reqConnGen);
         return;
       }
       const msg = isPaneBlockedDialogError(e)
         ? 'Live pane is currently showing a blocked dialog — nothing was sent. Open the session to inspect.'
-        : e instanceof Error
-          ? e.message
-          : 'Action failed';
+        : isSocketRemoteUnsupportedError(e)
+          ? 'Prompt actions are unsupported for linked tasks on socket-only remote machines — nothing was sent.'
+          : e instanceof Error
+            ? e.message
+            : 'Action failed';
+      // Pre-claim or generic execution failure: token consumption is NOT established, so keep
+      // `tokenConsumed: false` so Cancel/dismiss/unmount revokes the token cleanly (Audit P0.1).
       confirmDraft = {
         ...draft,
         submitting: false,
-        executed: true,
+        submissionAttempted: true,
+        tokenConsumed: false,
         error: msg,
       };
       await load(true);
-      void syncGlobalOpenLoopsAndFleet();
+      void syncGlobalOpenLoopsAndFleet(reqConnGen);
     } finally {
-      setBusy(draft.loop.id, false);
+      if (reqConnGen === app.connectionGeneration) setBusy(draft.loop.id, false);
     }
   }
 
@@ -520,46 +804,172 @@
     else app.openLoopTarget(loop);
   }
 
+  function resetScopeAndLoad() {
+    loadSeq += 1;
+    loops = [];
+    nextCursor = null;
+    loadingMore = false;
+    error = null;
+    loading = true;
+    void load();
+  }
+
   function selectStatus(next: string) {
     const casted = next as InboxStatusFilter;
     if (casted === statusFilter) return;
     statusFilter = casted;
-    nextCursor = null;
-    void load();
+    resetScopeAndLoad();
   }
 
   function selectProject(nextProjectId: number | null) {
     if (nextProjectId === projectFilter) return;
     projectFilter = nextProjectId;
     app.inboxProjectFilter = nextProjectId;
-    nextCursor = null;
-    void load();
+    resetScopeAndLoad();
+  }
+
+  function formatSnoozeMinutes(minutes: number): string {
+    if (minutes >= 1440 && minutes % 1440 === 0) {
+      const days = minutes / 1440;
+      return `${days} ${days === 1 ? 'day' : 'days'} (${minutes.toLocaleString()} min)`;
+    }
+    if (minutes >= 60 && minutes % 60 === 0) {
+      const hours = minutes / 60;
+      return `${hours} ${hours === 1 ? 'hour' : 'hours'} (${minutes.toLocaleString()} min)`;
+    }
+    return `${minutes.toLocaleString()} minutes`;
   }
 
   const verbatimAction = $derived(confirmDraft?.confirmation.action ?? confirmDraft?.action ?? null);
-  const verbatimPromptText = $derived(
-    verbatimAction?.type === 'prompt' ? (verbatimAction.payload?.text ?? '') : null
+  const verbatimIsPaneAction = $derived(
+    verbatimAction?.type === 'prompt' || verbatimAction?.type === 'keys'
   );
-  const verbatimKeys = $derived(
-    verbatimAction?.type === 'keys' ? (verbatimAction.payload?.keys ?? []) : null
-  );
+
+  const verbatimPayloadView = $derived.by((): {
+    label: string;
+    meta: string;
+    text: string;
+  } | null => {
+    const act = verbatimAction;
+    if (!act) return null;
+    if (act.type === 'prompt') {
+      const text = act.payload?.text ?? '';
+      return {
+        label: 'Verbatim Prompt Payload',
+        meta: `${text.length} chars`,
+        text,
+      };
+    }
+    if (act.type === 'keys') {
+      const keys = act.payload?.keys ?? [];
+      return {
+        label: 'Verbatim Keys Payload',
+        meta: `${keys.length} ${keys.length === 1 ? 'key' : 'keys'}`,
+        text: keys.join('  '),
+      };
+    }
+    if (act.type === 'snooze') {
+      const p = act.payload;
+      if ('until' in p && typeof p.until === 'string' && p.until.trim()) {
+        return {
+          label: 'Snooze Until (Verbatim Timestamp)',
+          meta: 'Absolute UTC',
+          text: `Until: ${p.until.trim()}`,
+        };
+      }
+      if ('minutes' in p && typeof p.minutes === 'number') {
+        return {
+          label: 'Snooze Duration',
+          meta: `${p.minutes} min`,
+          text: `Snooze for ${formatSnoozeMinutes(p.minutes)}`,
+        };
+      }
+      return {
+        label: 'Snooze Payload',
+        meta: 'JSON',
+        text: JSON.stringify(p, null, 2),
+      };
+    }
+    if (act.type === 'resolve' || act.type === 'dismiss') {
+      const verb = act.type === 'resolve' ? 'Resolve loop' : 'Dismiss loop';
+      const note = act.payload?.note?.trim() ?? '';
+      return {
+        label: act.type === 'resolve' ? 'Resolve Action Payload' : 'Dismiss Action Payload',
+        meta: note ? `${note.length} chars` : 'No note',
+        text: note ? `${verb}\nNote: ${note}` : verb,
+      };
+    }
+    return {
+      label: 'Action Payload',
+      meta: 'JSON',
+      text: JSON.stringify(act.payload ?? {}, null, 2),
+    };
+  });
 
   // Sync incoming project filter jumps from Fleet project pills.
   $effect(() => {
     const externalProject = app.inboxProjectFilter;
     if (externalProject !== projectFilter) {
       projectFilter = externalProject;
-      nextCursor = null;
-      void load();
+      resetScopeAndLoad();
+    }
+  });
+
+  // Guard standalone mounts against hub switches (Audit P1.1):
+  // revoke outstanding confirmation on the OLD hub, drop stale cards, and reload from the NEW hub.
+  $effect(() => {
+    const nextGen = app.connectionGeneration;
+    if (nextGen !== mountedConnGen) {
+      mountedConnGen = nextGen;
+      confirmGen += 1;
+      if (confirmDraft) {
+        const stale = confirmDraft;
+        confirmDraft = null;
+        if (!stale.tokenConsumed) {
+          void revokeTokenOnce(
+            stale.settingsSnapshot,
+            stale.connectionGeneration,
+            stale.loop.id,
+            stale.confirmation.token,
+            stale.action.id
+          );
+        }
+      }
+      busyLoopIds = {};
+      resetScopeAndLoad();
     }
   });
 
   onMount(() => {
+    // Android hardware/gesture Back dismisses & revokes confirmation sheet BEFORE leaving Inbox (Audit P0.1).
+    const unregisterBack = app.registerBackDismisser(() => {
+      if (confirmDraft !== null) {
+        void cancelConfirmation();
+        return true;
+      }
+      return false;
+    });
+
     void load();
     const timer = setInterval(() => {
       if (app.visible && !app.loopsUnsupported) void load(true);
     }, app.intervals.projects);
-    return () => clearInterval(timer);
+
+    return () => {
+      destroyed = true;
+      confirmGen += 1;
+      unregisterBack();
+      clearInterval(timer);
+      if (confirmDraft && !confirmDraft.tokenConsumed) {
+        void revokeTokenOnce(
+          confirmDraft.settingsSnapshot,
+          confirmDraft.connectionGeneration,
+          confirmDraft.loop.id,
+          confirmDraft.confirmation.token,
+          confirmDraft.action.id
+        );
+      }
+    };
   });
 
   let wasVisible = true;
@@ -755,46 +1165,37 @@
       <p class="t-meta target-line">
         <strong>{confirmDraft.loop.headline}</strong>
       </p>
-      <div class="target-chips">
-        {#if confirmDraft.loop.machine}
-          <span class="t-chip">
-            {fleetMachineLabel(confirmDraft.loop.machine, app.fleet?.machines ?? [], app.machines)}
-          </span>
-        {/if}
-        {#if confirmDraft.loop.provider}
-          <span class="t-chip">{confirmDraft.loop.provider}</span>
-        {/if}
-        {#if confirmDraft.loop.bridge_pane_id || confirmDraft.loop.pane_id}
-          <span class="t-chip mono">
-            {confirmDraft.loop.bridge_pane_id || confirmDraft.loop.pane_id}
-          </span>
-        {/if}
-        {#if confirmDraft.loop.terminal_id}
-          <span class="t-chip mono">{confirmDraft.loop.terminal_id}</span>
-        {/if}
-      </div>
-
-      {#if verbatimPromptText !== null}
-        <div class="payload-box">
-          <div class="payload-head">
-            <span class="t-label">Verbatim Prompt Payload</span>
-            <span class="t-meta mono">{verbatimPromptText.length} chars</span>
-          </div>
-          <pre
-            class="verbatim-payload mono selectable"
-            data-testid="confirm-verbatim-payload"
-          >{verbatimPromptText}</pre>
+      {#if verbatimIsPaneAction}
+        <div class="target-chips">
+          {#if confirmDraft.loop.machine}
+            <span class="t-chip">
+              {fleetMachineLabel(confirmDraft.loop.machine, app.fleet?.machines ?? [], app.machines)}
+            </span>
+          {/if}
+          {#if confirmDraft.loop.provider}
+            <span class="t-chip">{confirmDraft.loop.provider}</span>
+          {/if}
+          {#if confirmDraft.loop.bridge_pane_id || confirmDraft.loop.pane_id}
+            <span class="t-chip mono">
+              {confirmDraft.loop.bridge_pane_id || confirmDraft.loop.pane_id}
+            </span>
+          {/if}
+          {#if confirmDraft.loop.terminal_id}
+            <span class="t-chip mono">{confirmDraft.loop.terminal_id}</span>
+          {/if}
         </div>
-      {:else if verbatimKeys !== null}
+      {/if}
+
+      {#if verbatimPayloadView}
         <div class="payload-box">
           <div class="payload-head">
-            <span class="t-label">Verbatim Keys Payload</span>
-            <span class="t-meta mono">{verbatimKeys.length} {verbatimKeys.length === 1 ? 'key' : 'keys'}</span>
+            <span class="t-label">{verbatimPayloadView.label}</span>
+            <span class="t-meta mono">{verbatimPayloadView.meta}</span>
           </div>
           <pre
             class="verbatim-payload mono selectable"
             data-testid="confirm-verbatim-payload"
-          >{verbatimKeys.join('  ')}</pre>
+          >{verbatimPayloadView.text}</pre>
         </div>
       {/if}
 
@@ -804,9 +1205,14 @@
         </div>
       {/if}
 
-      <p class="t-meta guard-note">
-        Protected by 4-field pane occupant guard and live blocked-dialog verification.
-        Cancelling revokes this single-use confirmation token immediately.
+      <p class="t-meta guard-note" data-testid="confirm-guard-note">
+        {#if verbatimIsPaneAction}
+          Protected by 4-field pane occupant guard and live blocked-dialog verification.
+          Cancelling revokes this single-use confirmation token immediately.
+        {:else}
+          Ledger-only action (does not write to any terminal pane).
+          Cancelling revokes this single-use confirmation token immediately.
+        {/if}
       </p>
 
       <div class="sheet-actions">
@@ -822,11 +1228,17 @@
         <button
           type="button"
           class="sheet-btn primary"
-          disabled={confirmDraft.submitting || confirmDraft.executed}
+          disabled={confirmDraft.submitting || confirmDraft.submissionAttempted}
           data-testid="confirm-execute-btn"
           onclick={() => void executeConfirmedAction()}
         >
-          {confirmDraft.submitting ? 'Sending…' : 'Confirm & Send'}
+          {confirmDraft.submitting
+            ? verbatimIsPaneAction
+              ? 'Sending…'
+              : 'Applying…'
+            : verbatimIsPaneAction
+              ? 'Confirm & Send'
+              : 'Confirm Action'}
         </button>
       </div>
     </div>

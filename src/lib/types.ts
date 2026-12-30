@@ -154,6 +154,9 @@ export interface Machine {
   reachable: boolean;
   /** What to call it. For `local` this is the hub's own name, wherever it runs. */
   label?: string | null;
+  /** Optional transport type reported by newer hubs (`http`, `socket`, or `local`). */
+  transport?: 'http' | 'socket' | 'local';
+  is_hub?: boolean;
   /** Optional explicit capability advertisement from newer hubs. */
   can_create_tabs?: boolean;
   features?: string[];
@@ -213,6 +216,9 @@ export interface FleetMachine {
   config_name?: string;
   is_hub?: boolean;
   label?: string | null;
+  /** Optional transport mode (`http`, `socket`, or `local`) for capability-aware UI. */
+  transport?: 'http' | 'socket' | 'local';
+  features?: string[];
   reachable: boolean;
   herdr_available?: boolean;
   last_transport_ok_at?: string | null;
@@ -616,24 +622,57 @@ export type LoopRunStatus =
 
 export type LoopReconcileOutcome = 'delivered' | 'retry_ready';
 
-export interface LoopActionPayload {
-  text?: string;
-  keys?: string[];
-  minutes?: number;
-  until?: string;
-  placeholder?: string;
-  note?: string;
-}
+export type SnoozeTarget =
+  | { minutes: number; until?: never }
+  | { until: string; minutes?: never };
 
-export interface LoopAction {
+interface LoopActionBase {
   id: string;
   label: string;
-  type: LoopActionType;
-  payload: LoopActionPayload;
   confirm?: boolean;
   requires_confirmation?: boolean;
   resolves_loop?: boolean;
 }
+
+export interface PromptLoopAction extends LoopActionBase {
+  type: 'prompt';
+  payload: { text: string };
+}
+
+export interface KeysLoopAction extends LoopActionBase {
+  type: 'keys';
+  payload: { keys: LoopApprovedKey[] };
+}
+
+export interface SnoozeLoopAction extends LoopActionBase {
+  type: 'snooze';
+  payload: SnoozeTarget;
+}
+
+export interface ResolveLoopAction extends LoopActionBase {
+  type: 'resolve';
+  payload: { note?: string };
+}
+
+export interface DismissLoopAction extends LoopActionBase {
+  type: 'dismiss';
+  payload: { note?: string };
+}
+
+export interface ReplyLoopAction extends LoopActionBase {
+  type: 'reply';
+  payload: { placeholder?: string };
+}
+
+export type LoopAction =
+  | PromptLoopAction
+  | KeysLoopAction
+  | SnoozeLoopAction
+  | ResolveLoopAction
+  | DismissLoopAction
+  | ReplyLoopAction;
+
+export type LoopActionPayload = LoopAction['payload'];
 
 export interface LoopRun {
   id: number;
@@ -691,6 +730,14 @@ export interface OpenLoop {
   resolution_note: string;
   telegram_chat_id: number | null;
   telegram_thread_id: number | null;
+  /** Optional transport / capability hints for socket-only remote task prompts (OPEN-LOOPS-SPEC v8 §4.4). */
+  machine_transport?: 'http' | 'socket' | 'local' | null;
+  remote_followup_supported?: boolean;
+  capabilities?: {
+    prompt?: boolean;
+    keys?: boolean;
+    [key: string]: unknown;
+  };
   created_at: string;
   updated_at: string;
   resolved_at: string | null;
@@ -770,18 +817,14 @@ export interface PatchLoopRequest {
   headline?: string;
   question?: string;
   priority?: LoopPriority;
-  kind?: LoopKind;
   suggested_actions?: LoopAction[];
   blocked_episode_id?: string | null;
-  resolution_note?: string;
 }
 
-export interface SnoozeLoopRequest {
+export type SnoozeLoopRequest = {
   expected_version: number;
   client_op_id?: string;
-  minutes?: number;
-  until?: string;
-}
+} & SnoozeTarget;
 
 export interface ResolveLoopRequest {
   expected_version: number;

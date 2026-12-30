@@ -14,6 +14,7 @@
   import { relativeTime } from '../lib/format';
   import {
     fleetMachineLabel,
+    isLoopPromptSupported,
     loopEffectiveState,
     loopKindLabel,
     loopPriorityLabel,
@@ -98,6 +99,16 @@
     if (hours < 48) return `in ${hours}h`;
     return `in ${Math.round(hours / 24)}d`;
   });
+
+  const promptSupport = $derived(
+    isLoopPromptSupported(loop, { fleet: app.fleet, machines: app.machines })
+  );
+  const visibleSuggestedActions = $derived(
+    loop.suggested_actions.filter((a) => !(a.type === 'prompt' && !promptSupport.supported))
+  );
+  const hiddenSocketPrompt = $derived(
+    !promptSupport.supported && loop.suggested_actions.some((a) => a.type === 'prompt')
+  );
 
   function isPaneMutatingAction(action: LoopAction): boolean {
     return action.type === 'prompt' || action.type === 'keys';
@@ -234,33 +245,40 @@
     </div>
   {/if}
 
-  {#if (effectiveState === 'open' || effectiveState === 'snoozed') && loop.suggested_actions.length > 0}
-    <div class="suggested-row" role="group" aria-label="Suggested actions">
-      {#each loop.suggested_actions as action (action.id)}
-        {@const needsConfirm = loopRequiresConfirmation(action)}
-        {@const paneAction = isPaneMutatingAction(action)}
-        <button
-          type="button"
-          class="btn suggested"
-          class:pane-action={paneAction}
-          disabled={actionDisabled(action)}
-          title={paneAction && !loop.guard_complete
-            ? 'Pane guard identity is incomplete — open the session to inspect'
-            : needsConfirm
-              ? 'Opens full payload review before sending'
-              : action.label}
-          data-testid="loop-suggested-action"
-          data-action-id={action.id}
-          onclick={() => onTriggerAction(loop, action)}
-        >
-          <span>{action.label}</span>
-          {#if needsConfirm}
-            <span class="confirm-tag">Review</span>
-          {/if}
-        </button>
-      {/each}
-    </div>
-    {#if !loop.guard_complete && loop.suggested_actions.some(isPaneMutatingAction)}
+  {#if (effectiveState === 'open' || effectiveState === 'snoozed') && (visibleSuggestedActions.length > 0 || hiddenSocketPrompt)}
+    {#if visibleSuggestedActions.length > 0}
+      <div class="suggested-row" role="group" aria-label="Suggested actions">
+        {#each visibleSuggestedActions as action (action.id)}
+          {@const needsConfirm = loopRequiresConfirmation(action)}
+          {@const paneAction = isPaneMutatingAction(action)}
+          <button
+            type="button"
+            class="btn suggested"
+            class:pane-action={paneAction}
+            disabled={actionDisabled(action)}
+            title={paneAction && !loop.guard_complete
+              ? 'Pane guard identity is incomplete — open the session to inspect'
+              : needsConfirm
+                ? 'Opens full payload review before sending'
+                : action.label}
+            data-testid="loop-suggested-action"
+            data-action-id={action.id}
+            onclick={() => onTriggerAction(loop, action)}
+          >
+            <span>{action.label}</span>
+            {#if needsConfirm}
+              <span class="confirm-tag">Review</span>
+            {/if}
+          </button>
+        {/each}
+      </div>
+    {/if}
+    {#if hiddenSocketPrompt && promptSupport.reason}
+      <p class="t-meta guard-warning" data-testid="socket-remote-prompt-note">
+        {promptSupport.reason}
+      </p>
+    {/if}
+    {#if !loop.guard_complete && visibleSuggestedActions.some(isPaneMutatingAction)}
       <p class="t-meta guard-warning">
         Pane guard metadata is incomplete; guarded pane actions are disabled. Open the session directly to inspect.
       </p>
