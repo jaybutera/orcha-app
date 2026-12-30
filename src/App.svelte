@@ -4,6 +4,7 @@
   import OfflineStrip from './components/OfflineStrip.svelte';
   import EmptyState from './components/EmptyState.svelte';
   import Fleet from './screens/Fleet.svelte';
+  import Inbox from './screens/Inbox.svelte';
   import Projects from './screens/Projects.svelte';
   import ProjectDetail from './screens/ProjectDetail.svelte';
   import TaskDetail from './screens/TaskDetail.svelte';
@@ -12,10 +13,10 @@
   import Usage from './screens/Usage.svelte';
   import SettingsSheet from './screens/SettingsSheet.svelte';
   import { app, type FleetRoot } from './lib/store.svelte';
-  import { apiFailureText, bridge, projtrack } from './lib/api';
+  import { apiFailureText, bridge, isLoopsUnsupportedError, projtrack } from './lib/api';
   import { paneIdForRef } from './lib/pane-id';
   import { startChatWatch } from './lib/chat-watch';
-  import type { FleetPane, Task } from './lib/types';
+  import type { FleetPane, OpenLoop, Task } from './lib/types';
   import { onMount } from 'svelte';
 
   let wide = $state(false);
@@ -110,8 +111,17 @@
     }
   }
 
+  function openInbox(projectId?: number) {
+    app.openInbox(projectId ?? null);
+  }
+
+  function openLoopTarget(loop: OpenLoop) {
+    app.openLoopTarget(loop);
+  }
+
   onMount(() => {
-    if (location.hash === '#usage') app.tab = 'usage';
+    if (location.hash === '#inbox') app.tab = 'inbox';
+    else if (location.hash === '#usage') app.tab = 'usage';
     else if (location.hash === '#chat') app.tab = 'chat';
     const mq = window.matchMedia('(min-width: 900px)');
     const apply = () => (wide = mq.matches);
@@ -180,6 +190,23 @@
     void pollPanes();
     const paneTimer = setInterval(pollPanes, app.intervals.projects);
 
+    // Live cross-sync for Open Loops badge & needsAttention while on other tabs.
+    const pollLoops = async () => {
+      if (!app.visible || app.loopsUnsupported) return;
+      if (typeof projtrack.loops?.list !== 'function') return;
+      try {
+        const res = await projtrack.loops.list(app.settings, { state: 'open', limit: 50 });
+        app.setOpenLoopsSnapshot(res);
+      } catch (e) {
+        if (isLoopsUnsupportedError(e)) {
+          app.enableLoopsUnsupported();
+        }
+        // Background badge sync swallows transient outages (the active screen owns error banners).
+      }
+    };
+    void pollLoops();
+    const loopsTimer = setInterval(pollLoops, app.intervals.projects);
+
     // The orchestrator's news while the chat is not on screen: the tab dot, a
     // toast, and a system notification. Lives here rather than in Chat because
     // Chat is not mounted when it is needed.
@@ -190,6 +217,7 @@
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('popstate', onPop);
       clearInterval(paneTimer);
+      clearInterval(loopsTimer);
       stopChatWatch();
     };
   });
@@ -203,7 +231,11 @@
 <AppShell {hideBar}>
   <OfflineStrip show={app.offline} />
 
-  {#if app.tab === 'chat'}
+  {#if app.tab === 'inbox'}
+    <div class="pane full">
+      <Inbox onOpenLoopTarget={openLoopTarget} />
+    </div>
+  {:else if app.tab === 'chat'}
     <div class="pane full">
       <Chat onOpenPane={openPane} />
     </div>
@@ -218,6 +250,7 @@
             onOpenProject={openProject}
             onOpenPane={openFleetPane}
             onOpenSession={openSession}
+            onOpenInbox={openInbox}
             selectedProjectId={selectedProjectId}
             selectedPaneId={selectedPaneId}
           />
@@ -283,6 +316,7 @@
           onOpenProject={openProject}
           onOpenPane={openFleetPane}
           onOpenSession={openSession}
+          onOpenInbox={openInbox}
         />
       {:else if route.screen === 'sessions'}
         <Sessions onOpenSession={openSession} onSelectRoot={selectFleetRoot} />

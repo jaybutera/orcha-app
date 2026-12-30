@@ -3,9 +3,24 @@
 
 import { DEFAULTS, loadSettings, saveSettings, POLL_INTERVALS, type Settings } from './settings';
 import { paneIndex, type PaneIndex } from './live';
-import type { FleetPane, FleetProject, FleetResponse, Machine, MachinesMeta, Pane } from './types';
+import {
+  buildFleetPaneFromLoop,
+  loopEffectiveState,
+  projectOpenLoopStats,
+  sortLoopsForTriage,
+} from './fleet';
+import type {
+  FleetPane,
+  FleetProject,
+  FleetResponse,
+  LoopListResponse,
+  Machine,
+  MachinesMeta,
+  OpenLoop,
+  Pane,
+} from './types';
 
-export type Tab = 'fleet' | 'chat' | 'usage';
+export type Tab = 'inbox' | 'fleet' | 'chat' | 'usage';
 export type FleetRoot = 'fleet' | 'sessions' | 'projects';
 
 export type FleetRoute =
@@ -48,6 +63,23 @@ class AppStore {
   fleet = $state<FleetResponse | null>(null);
   /** True only when GET /projtrack/fleet returned 404/501 on an older hub. */
   fleetLegacyFallback = $state(false);
+
+  /** Latest ranked open loops cached from GET /projtrack/loops (Phase 3). */
+  openLoops = $state<OpenLoop[]>([]);
+  /** Aggregate Open Loop counts from the latest loops or fleet sync. */
+  openLoopsTotal = $state(0);
+  snoozedLoopsTotal = $state(0);
+  uncertainLoopsTotal = $state(0);
+  /** True after at least one successful GET /projtrack/loops poll. */
+  loopsKnown = $state(false);
+  /** True only when GET /projtrack/loops returned 404/501 on an older backend. */
+  loopsUnsupported = $state(false);
+  /** Timestamp of the latest successful Open Loops sync. */
+  loopsUpdatedAt = $state<string | null>(null);
+  /** Optional project filter pre-selected when jumping to Inbox from a Fleet card. */
+  inboxProjectFilter = $state<number | null>(null);
+  /** Monotonic revision bumped after loop mutations to trigger live cross-sync. */
+  loopsSyncRevision = $state(0);
 
   /** Scroll offsets kept per tab so switching tabs restores position. */
   scroll = $state<Record<string, number>>({});
@@ -111,7 +143,39 @@ class AppStore {
     return this.failures >= 2;
   }
 
+  /** Total effective-open loops for the Inbox navigation badge. */
+  get openLoopsBadgeCount(): number {
+    if (this.loopsUnsupported) return 0;
+    if (this.loopsKnown) return this.openLoopsTotal;
+    return this.fleet?.totals?.open_loops ?? 0;
+  }
+
+  /** Number of P0 open loops driving high-urgency badge emphasis. */
+  get openLoopsP0Count(): number {
+    if (this.loopsUnsupported) return 0;
+    if (this.loopsKnown) {
+      return this.openLoops.filter(
+        (l) => loopEffectiveState(l) === 'open' && l.priority === 0
+      ).length;
+    }
+    if (this.fleet?.totals?.open_loops_p0 !== undefined) {
+      return this.fleet.totals.open_loops_p0;
+    }
+    if (this.fleet?.projects?.length) {
+      return this.fleet.projects.reduce((sum, p) => sum + projectOpenLoopStats(p).p0Count, 0);
+    }
+    return 0;
+  }
+
+  /** Total loops currently blocked on an `unknown` uncertain-delivery run. */
+  get openLoopsUncertainCount(): number {
+    if (this.loopsUnsupported) return 0;
+    if (this.loopsKnown) return this.uncertainLoopsTotal;
+    return this.fleet?.totals?.uncertain_loops ?? 0;
+  }
+
   get needsAttention(): boolean {
+    if (this.openLoopsBadgeCount > 0 || this.openLoopsUncertainCount > 0) return true;
     if (this.fleet) return (this.fleet.totals?.blocked ?? 0) > 0;
     return this.panes.some((p) => p.agent_status === 'blocked');
   }
@@ -227,6 +291,103 @@ class AppStore {
   setFleet(data: FleetResponse) {
     this.fleet = data;
     this.fleetLegacyFallback = false;
+    // Hydrate Open Loops counts from Fleet enrichment before the first loops poll lands.
+    if (
+      !this.loopsKnown &&
+      !this.loopsUnsupported &&
+      data.totals &&
+      (data.totals.open_loops !== undefined ||
+        data.totals.snoozed_loops !== undefined ||
+        data.totals.uncertain_loops !== undefined)
+    ) {
+      this.openLoopsTotal = data.totals.open_loops ?? 0;
+      this.snoozedLoopsTotal = data.totals.snoozed_loops ?? 0;
+      this.uncertainLoopsTotal = data.totals.uncertain_loops ?? 0;
+    }
+  }
+
+  /** Record a snapshot from GET /projtrack/loops (typically unfiltered `state=open`). */
+  setOpenLoopsSnapshot(res: LoopListResponse, opts: { replaceList?: boolean } = {}) {
+    this.openLoopsTotal = res.total_open ?? 0;
+    this.snoozedLoopsTotal = res.total_snoozed ?? 0;
+    this.uncertainLoopsTotal = res.total_uncertain ?? 0;
+    this.loopsKnown = true;
+    this.loopsUnsupported = false;
+    this.loopsUpdatedAt = res.generated_at ?? new Date().toISOString();
+    if (opts.replaceList !== false) {
+      this.openLoops = sortLoopsForTriage(res.loops ?? []);
+    }
+  }
+
+  /** Graceful backward compatibility when an older backend returns 404/501 for /projtrack/loops. */
+  enableLoopsUnsupported() {
+    this.loopsUnsupported = true;
+    this.loopsKnown = false;
+    this.openLoops = [];
+    this.openLoopsTotal = 0;
+    this.snoozedLoopsTotal = 0;
+    this.uncertainLoopsTotal = 0;
+  }
+
+  /**
+   * Optimistically reflect a single loop mutation into the global cache and bump
+   * `loopsSyncRevision` so Inbox, Fleet cards, and AppShell badges cross-sync immediately.
+   */
+  applyLoopMutation(updated: OpenLoop) {
+    const prev = this.openLoops.find((l) => l.id === updated.id);
+    const prevState = prev ? loopEffectiveState(prev) : null;
+    const nextState = loopEffectiveState(updated);
+    const prevUncertain = prev?.active_run?.status === 'unknown';
+    const nextUncertain = updated.active_run?.status === 'unknown';
+
+    if (nextState === 'open') {
+      const rest = this.openLoops.filter((l) => l.id !== updated.id);
+      this.openLoops = sortLoopsForTriage([...rest, updated]);
+      if (this.loopsKnown && prevState !== 'open') {
+        this.openLoopsTotal += 1;
+        if (prevState === 'snoozed') {
+          this.snoozedLoopsTotal = Math.max(0, this.snoozedLoopsTotal - 1);
+        }
+      }
+    } else {
+      if (prev) {
+        this.openLoops = this.openLoops.filter((l) => l.id !== updated.id);
+        if (this.loopsKnown && prevState === 'open') {
+          this.openLoopsTotal = Math.max(0, this.openLoopsTotal - 1);
+        }
+      }
+      if (this.loopsKnown && nextState === 'snoozed' && prevState !== 'snoozed') {
+        this.snoozedLoopsTotal += 1;
+      } else if (this.loopsKnown && prevState === 'snoozed' && nextState !== 'snoozed') {
+        this.snoozedLoopsTotal = Math.max(0, this.snoozedLoopsTotal - 1);
+      }
+    }
+
+    if (this.loopsKnown) {
+      if (!prevUncertain && nextUncertain) this.uncertainLoopsTotal += 1;
+      else if (prevUncertain && !nextUncertain) {
+        this.uncertainLoopsTotal = Math.max(0, this.uncertainLoopsTotal - 1);
+      }
+    }
+
+    this.loopsSyncRevision += 1;
+  }
+
+  bumpLoopsSync() {
+    this.loopsSyncRevision += 1;
+  }
+
+  /** Reset Open Loops cache (used on reconnect/settings change or in tests). */
+  resetLoopsState() {
+    this.openLoops = [];
+    this.openLoopsTotal = 0;
+    this.snoozedLoopsTotal = 0;
+    this.uncertainLoopsTotal = 0;
+    this.loopsKnown = false;
+    this.loopsUnsupported = false;
+    this.loopsUpdatedAt = null;
+    this.inboxProjectFilter = null;
+    this.loopsSyncRevision = 0;
   }
 
   /**
@@ -287,10 +448,14 @@ class AppStore {
 
   /** Wraps a state change in a view transition when the platform has one. */
   transition(fn: () => void) {
+    if (typeof document === 'undefined' || typeof window === 'undefined') {
+      fn();
+      return;
+    }
     const doc = document as Document & {
       startViewTransition?: (cb: () => void) => { finished: Promise<void> };
     };
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
     if (doc.startViewTransition && !reduced) doc.startViewTransition(fn);
     else fn();
   }
@@ -338,23 +503,72 @@ class AppStore {
     this.setTab('fleet');
   }
 
-  /** Deep link from a chat event: push the task and switch to Fleet. */
-  openTask(taskId: number, projectId: number) {
+  /** Jump to the Inbox tab, optionally filtered to a single project. */
+  openInbox(projectId?: number | null) {
+    this.inboxProjectFilter = projectId ?? null;
+    this.setTab('inbox');
+  }
+
+  /** Deep link from a chat event or Open Loop: push the task and switch to Fleet. */
+  openTask(
+    taskId: number,
+    projectId: number,
+    opts?: { paneId?: string; paneMeta?: FleetPane }
+  ) {
     const root: FleetRoute =
       this.fleetRoot === 'fleet' && !this.fleetLegacyFallback
         ? { screen: 'fleet' }
         : { screen: 'projects' };
-    this.stack = [root, { screen: 'project', projectId }, { screen: 'task', taskId, projectId }];
+    this.stack = [
+      root,
+      { screen: 'project', projectId },
+      {
+        screen: 'task',
+        taskId,
+        projectId,
+        ...(opts?.paneId ? { paneId: opts.paneId } : {}),
+        ...(opts?.paneMeta ? { paneMeta: opts.paneMeta } : {}),
+      },
+    ];
     this.setTab('fleet');
   }
 
-  /** Android back: pop the Fleet stack, else leave Chat, else let the app exit. */
+  /**
+   * 1-tap guarded jump from an Open Loop into TaskDetail, live guarded session,
+   * or ProjectDetail (for project-only loops without a linked task or pane).
+   */
+  openLoopTarget(loop: OpenLoop) {
+    const bridgePaneId = loop.bridge_pane_id?.trim() || undefined;
+    const paneMeta =
+      (bridgePaneId ? this.fleetPaneFor(bridgePaneId) : undefined) ??
+      buildFleetPaneFromLoop(loop);
+
+    if (loop.task_id != null) {
+      this.openTask(loop.task_id, loop.project_id, {
+        paneId: bridgePaneId,
+        paneMeta,
+      });
+      return;
+    }
+    if (bridgePaneId) {
+      this.openSession(bridgePaneId, paneMeta);
+      return;
+    }
+    const root: FleetRoute =
+      this.fleetRoot === 'fleet' && !this.fleetLegacyFallback
+        ? { screen: 'fleet' }
+        : { screen: 'projects' };
+    this.stack = [root, { screen: 'project', projectId: loop.project_id }];
+    this.setTab('fleet');
+  }
+
+  /** Android back: pop the Fleet stack, else leave secondary tab, else let the app exit. */
   handleBack(): boolean {
     if (this.settingsOpen) {
       this.settingsOpen = false;
       return true;
     }
-    if (this.tab === 'chat' || this.tab === 'usage') {
+    if (this.tab === 'inbox' || this.tab === 'chat' || this.tab === 'usage') {
       this.setTab('fleet');
       return true;
     }

@@ -9,7 +9,12 @@ import type {
   FleetProject,
   FleetQueuedJob,
   FleetWorkspace,
+  LoopAction,
+  LoopKind,
+  LoopPriority,
+  LoopState,
   Machine,
+  OpenLoop,
   Pane,
   PanePreconditions,
   PaneRead,
@@ -818,4 +823,177 @@ export function buildPanePreconditions(sources: {
     }
   }
   return preconditionsForOccupant(primary);
+}
+
+// ---------- Open Loops helpers (Phase 3 / OPEN-LOOPS-SPEC v8) ----------
+
+export interface ProjectOpenLoopStats {
+  openCount: number;
+  snoozedCount: number;
+  uncertainCount: number;
+  p0Count: number;
+  topLoops: OpenLoop[];
+}
+
+export function loopEffectiveState(loop: Pick<OpenLoop, 'state' | 'effective_state'>): LoopState {
+  return loop.effective_state ?? loop.state;
+}
+
+export function loopPriorityLabel(priority: LoopPriority | number): string {
+  if (priority === 0) return 'P0';
+  if (priority === 1) return 'P1';
+  if (priority === 2) return 'P2';
+  return 'P3';
+}
+
+export function loopKindLabel(kind: LoopKind): string {
+  switch (kind) {
+    case 'blocked_prompt':
+      return 'Blocked';
+    case 'ready_to_ship':
+      return 'Ready to ship';
+    case 'awaiting_approval':
+      return 'Approval';
+    case 'awaiting_decision':
+      return 'Decision';
+    case 'needs_review':
+      return 'Review';
+    case 'fyi':
+      return 'FYI';
+  }
+}
+
+/**
+ * Unconditional Phase 1/3 confirmation policy (OPEN-LOOPS-SPEC v8 §3.5):
+ * EVERY pane-mutating action (`prompt`, `keys`) requires 2-step verbatim confirmation.
+ */
+export function loopRequiresConfirmation(action: LoopAction): boolean {
+  if (action.type === 'prompt' || action.type === 'keys') return true;
+  return Boolean(action.requires_confirmation ?? action.confirm);
+}
+
+function loopStateRank(state: LoopState): number {
+  if (state === 'open') return 0;
+  if (state === 'snoozed') return 1;
+  return 2;
+}
+
+/**
+ * Deterministic triage queue order matching OPEN-LOOPS-SPEC v8 §4.2:
+ * `effective_rank ASC (open=0, snoozed=1, closed=2)`, `priority ASC (0..3)`,
+ * `created_at ASC` (FIFO within priority), `id ASC`.
+ */
+export function sortLoopsForTriage(loops: readonly OpenLoop[]): OpenLoop[] {
+  return [...loops].sort((a, b) => {
+    const rankDiff = loopStateRank(loopEffectiveState(a)) - loopStateRank(loopEffectiveState(b));
+    if (rankDiff !== 0) return rankDiff;
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    const createdDiff = a.created_at.localeCompare(b.created_at);
+    if (createdDiff !== 0) return createdDiff;
+    return a.id - b.id;
+  });
+}
+
+/**
+ * Compute per-project Open Loop pill counts and preview items from Fleet enrichment
+ * (`counts.open_loops`, `counts.snoozed_loops`, `open_loops`, plus optional flat aliases
+ * `open_loops_count`, `open_loops_p0_count`, `open_loops_top`) and optional live loops cache.
+ */
+export function projectOpenLoopStats(
+  project: FleetProject,
+  liveOpenLoops?: readonly OpenLoop[]
+): ProjectOpenLoopStats {
+  const fromProject = project.open_loops ?? project.open_loops_top ?? [];
+  const fromLive = liveOpenLoops
+    ? liveOpenLoops.filter((l) => l.project_id === project.id)
+    : [];
+  const candidateLoops = fromProject.length > 0 ? fromProject : fromLive;
+  const topLoops = sortLoopsForTriage(
+    candidateLoops.filter((l) => loopEffectiveState(l) === 'open')
+  );
+
+  const openCount =
+    project.counts?.open_loops ??
+    project.open_loops_count ??
+    topLoops.length;
+
+  const snoozedCount =
+    project.counts?.snoozed_loops ??
+    candidateLoops.filter((l) => loopEffectiveState(l) === 'snoozed').length;
+
+  const p0FromList = topLoops.filter((l) => l.priority === 0).length;
+  const p0FromLive = fromLive.filter(
+    (l) => loopEffectiveState(l) === 'open' && l.priority === 0
+  ).length;
+  const p0Count =
+    project.counts?.open_loops_p0 ??
+    project.open_loops_p0_count ??
+    Math.max(p0FromList, p0FromLive);
+
+  const uncertainFromList = candidateLoops.filter((l) => l.active_run?.status === 'unknown').length;
+  const uncertainFromLive = fromLive.filter((l) => l.active_run?.status === 'unknown').length;
+  const uncertainCount =
+    project.counts?.uncertain_loops ?? Math.max(uncertainFromList, uncertainFromLive);
+
+  return {
+    openCount,
+    snoozedCount,
+    uncertainCount,
+    p0Count,
+    topLoops,
+  };
+}
+
+/**
+ * Construct a guarded `FleetPane` descriptor directly from an `OpenLoop`'s
+ * authoritative pane snapshot so 1-tap jump into `TaskDetail`/session carries
+ * complete occupant guard metadata even before a Fleet poll refreshes.
+ */
+export function buildFleetPaneFromLoop(loop: OpenLoop): FleetPane | undefined {
+  const bridgePaneId = loop.bridge_pane_id?.trim() || '';
+  const paneId = loop.pane_id?.trim() || '';
+  if (!bridgePaneId && !paneId) return undefined;
+
+  const terminalId = loop.guard?.expected_terminal_id || loop.terminal_id || '';
+  const provider = loop.guard?.expected_provider || loop.provider || 'unknown';
+  const agentSessionId = loop.guard?.expected_agent_session_id ?? loop.agent_session_id ?? null;
+  const occupancySeq = loop.guard?.expected_occupancy_seq ?? loop.occupancy_seq ?? 0;
+
+  return {
+    machine: loop.machine || 'local',
+    terminal_id: terminalId,
+    pane_id: paneId || bridgePaneId,
+    bridge_pane_id: bridgePaneId || paneId,
+    occupancy_seq: occupancySeq,
+    provider,
+    has_agent: provider !== 'shell',
+    agent_status: loop.kind === 'blocked_prompt' ? 'blocked' : 'idle',
+    agent_session_id: agentSessionId,
+    workspace_id: '',
+    workspace_label: loop.project_name || `Project #${loop.project_id}`,
+    tab_label: loop.headline,
+    cwd: '',
+    state: 'live',
+    guard:
+      loop.guard && Object.keys(loop.guard).length > 0
+        ? loop.guard
+        : terminalId
+          ? {
+              expected_terminal_id: terminalId,
+              ...(provider ? { expected_provider: provider } : {}),
+              ...(agentSessionId ? { expected_agent_session_id: agentSessionId } : {}),
+              ...(occupancySeq >= 1 ? { expected_occupancy_seq: occupancySeq } : {}),
+            }
+          : null,
+    ...(loop.task_id != null
+      ? {
+          task: {
+            id: loop.task_id,
+            title: loop.headline,
+            status: loop.task_status ?? 'running',
+            owns_project_id: loop.project_id,
+          },
+        }
+      : {}),
+  };
 }

@@ -11,6 +11,7 @@
     onGear,
     onMore,
     subtitle,
+    right,
     compact = false,
     viewTransitionName,
   }: {
@@ -20,6 +21,7 @@
     onGear?: () => void;
     onMore?: () => void;
     subtitle?: Snippet;
+    right?: Snippet;
     compact?: boolean;
     viewTransitionName?: string;
   } = $props();
@@ -38,8 +40,11 @@
     >
       {title}
     </h1>
-    {#if onAdd || onMore || onGear}
+    {#if right || onAdd || onMore || onGear}
       <div class="actions">
+        {#if right}
+          {@render right()}
+        {/if}
         {#if onAdd}
           <button class="icon-btn" aria-label="New session" onclick={onAdd}>
             <Icon name="plus" size={22} />

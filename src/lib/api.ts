@@ -4,11 +4,17 @@
 import type {
   ChatMessage,
   ChatState,
+  ConfirmLoopActionRequest,
   CreatedPane,
+  CreateLoopRequest,
+  CreateLoopResponse,
   CreatePaneKind,
   CreateProjectFromWorkspaceRequest,
   CreateProjectFromWorkspaceResponse,
   CreateProjectRequest,
+  DismissLoopRequest,
+  ExecuteLoopActionRequest,
+  ExecuteLoopActionResponse,
   FleetQueryOptions,
   FleetResponse,
   HistorySession,
@@ -16,14 +22,27 @@ import type {
   IgnoreWorkspaceResponse,
   LinkWorkspaceRequest,
   LinkWorkspaceResponse,
+  LoopConfirmation,
+  LoopListQuery,
+  LoopListResponse,
+  LoopMutationResponse,
+  LoopProtectionResponse,
   MachinesResponse,
+  OpenLoop,
   Pane,
   PanePreconditions,
   PaneRead,
+  PatchLoopRequest,
   Project,
   ProjectDetail,
   ProjectStatus,
   RebindWorkspaceRequest,
+  ReconcileLoopRequest,
+  ReopenLoopRequest,
+  ResolveLoopRequest,
+  RevokeLoopConfirmRequest,
+  RevokeLoopConfirmResponse,
+  SnoozeLoopRequest,
   Summary,
   SyncPaneResponse,
   Task,
@@ -99,6 +118,69 @@ export function isFleetUnsupportedError(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 404 || err.status === 501);
 }
 
+/** Extract machine-readable error code from `err.code` or JSON `body.error`. */
+export function apiErrorCode(err: unknown): string | undefined {
+  if (!(err instanceof ApiError)) return undefined;
+  if (err.code) return err.code;
+  const raw = err.body?.error;
+  if (typeof raw === 'string' && /^[a-z0-9_]+$/.test(raw.trim())) {
+    return raw.trim();
+  }
+  return undefined;
+}
+
+/**
+ * True ONLY when a hub does not implement Open Loops endpoints (404 or 501
+ * without a loop-specific unsupported action code like `socket_remote_followup_unsupported`).
+ */
+export function isLoopsUnsupportedError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if (err.status === 404) {
+    const code = apiErrorCode(err);
+    return code !== 'pane_gone' && code !== 'loop_not_found';
+  }
+  if (err.status === 501) {
+    const code = apiErrorCode(err);
+    return code !== 'socket_remote_followup_unsupported' && code !== 'guarded_io_unsupported';
+  }
+  return false;
+}
+
+/** True when an Open Loop mutation failed due to optimistic concurrency (`409 loop_state_changed`). */
+export function isLoopStateChangedError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 409 && apiErrorCode(err) === 'loop_state_changed';
+}
+
+/** True when an Open Loop has an uncertain delivery run blocking mutations or execution. */
+export function isDeliveryUncertainError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if (apiErrorCode(err) === 'delivery_uncertain') return true;
+  return err.body?.delivery_uncertain === true;
+}
+
+/** True when another Open Loop action run is currently in flight (`409 action_in_flight`). */
+export function isActionInFlightError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 409 && apiErrorCode(err) === 'action_in_flight';
+}
+
+/** True when a pane action was rejected because the executing host sees a live blocked dialog. */
+export function isPaneBlockedDialogError(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    err.status === 409 &&
+    apiErrorCode(err) === 'pane_blocked_dialog_unverified'
+  );
+}
+
+/** Generate a unique idempotency key (`client_op_id`) for mutating Open Loop requests. */
+export function generateClientOpId(prefix = 'app'): string {
+  const c = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+  if (c && typeof c.randomUUID === 'function') {
+    return `${prefix}_${c.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 function compactPreconditions(pre?: PanePreconditions): Record<string, unknown> {
   if (!pre) return {};
   const out: Record<string, unknown> = {};
@@ -122,6 +204,11 @@ function compactPreconditions(pre?: PanePreconditions): Record<string, unknown> 
 }
 
 const TIMEOUT_MS = 12_000;
+/**
+ * Guarded loop action execution can perform bounded remote marker lookup (10s)
+ * plus quota admission (8s) before pane dispatch (OPEN-LOOPS-SPEC v8 §3.2).
+ */
+const LOOP_EXECUTE_TIMEOUT_MS = 35_000;
 
 function joinUrl(base: string, path: string): string {
   return base.replace(/\/+$/, '') + path;
@@ -172,9 +259,9 @@ async function pickFetch(): Promise<FetchFn> {
  * half of the same v0.1.0 bug: a working network path presented as an
  * unreachable server.
  */
-function deadline(): { signal: AbortSignal; done: () => void } {
+function deadline(timeoutMs = TIMEOUT_MS): { signal: AbortSignal; done: () => void } {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(new Error('Request timed out')), TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(new Error('Request timed out')), timeoutMs);
   return { signal: ctrl.signal, done: () => clearTimeout(timer) };
 }
 
@@ -182,7 +269,8 @@ async function request<T>(
   base: string,
   path: string,
   settings: Settings,
-  init: RequestInit = {}
+  init: RequestInit = {},
+  timeoutMs = TIMEOUT_MS
 ): Promise<T> {
   if (!base) throw new ApiError('No URL configured');
   const headers: Record<string, string> = { ...((init.headers as Record<string, string>) ?? {}) };
@@ -190,7 +278,7 @@ async function request<T>(
   if (init.body) headers['Content-Type'] = 'application/json';
 
   const doFetch = await pickFetch();
-  const { signal, done } = deadline();
+  const { signal, done } = deadline(timeoutMs);
   let res: Response;
   try {
     res = await doFetch(joinUrl(base, path), { ...init, headers, signal });
@@ -400,6 +488,165 @@ export const projtrack = {
     }),
 
   health: (s: Settings) => request<unknown>(s.bridgeUrl, '/projtrack/health', s),
+
+  // ---------- Open Loops & Triage Queue (OPEN-LOOPS-SPEC v8 §4) ----------
+  loops: {
+    list: (s: Settings, opts: LoopListQuery = {}) => {
+      const q = new URLSearchParams();
+      if (opts.state) q.set('state', opts.state);
+      if (opts.project_id !== undefined) q.set('project_id', String(opts.project_id));
+      if (opts.task_id !== undefined) q.set('task_id', String(opts.task_id));
+      if (opts.machine) q.set('machine', opts.machine);
+      if (opts.telegram_thread_id !== undefined) {
+        q.set('telegram_thread_id', String(opts.telegram_thread_id));
+      }
+      if (opts.cursor) q.set('cursor', opts.cursor);
+      if (opts.limit !== undefined) q.set('limit', String(opts.limit));
+      const qs = q.toString();
+      return request<LoopListResponse>(
+        s.bridgeUrl,
+        qs ? `/projtrack/loops?${qs}` : '/projtrack/loops',
+        s
+      );
+    },
+
+    protection: (s: Settings, machine?: string) => {
+      const q = new URLSearchParams();
+      if (machine) q.set('machine', machine);
+      const qs = q.toString();
+      return request<LoopProtectionResponse>(
+        s.bridgeUrl,
+        qs ? `/projtrack/loops/protection?${qs}` : '/projtrack/loops/protection',
+        s
+      );
+    },
+
+    get: (s: Settings, id: number) =>
+      request<OpenLoop>(s.bridgeUrl, `/projtrack/loops/${id}`, s),
+
+    create: (s: Settings, body: CreateLoopRequest) =>
+      request<CreateLoopResponse>(s.bridgeUrl, '/projtrack/loops', s, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...body,
+          client_op_id: body.client_op_id ?? generateClientOpId('loop_create'),
+        }),
+      }),
+
+    patch: (s: Settings, id: number, body: PatchLoopRequest) =>
+      request<LoopMutationResponse>(s.bridgeUrl, `/projtrack/loops/${id}`, s, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          ...body,
+          client_op_id: body.client_op_id ?? generateClientOpId('loop_patch'),
+        }),
+      }),
+
+    snooze: (s: Settings, id: number, body: SnoozeLoopRequest) =>
+      request<LoopMutationResponse>(s.bridgeUrl, `/projtrack/loops/${id}/snooze`, s, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...body,
+          client_op_id: body.client_op_id ?? generateClientOpId('loop_snooze'),
+        }),
+      }),
+
+    /**
+     * Unsnooze a snoozed loop via POST /projtrack/loops/:id/reopen
+     * (OPEN-LOOPS-SPEC v8 §4.3: `/reopen` accepts `snoozed`, `resolved`, and `dismissed`).
+     */
+    unsnooze: (s: Settings, id: number, body: ReopenLoopRequest) =>
+      request<LoopMutationResponse>(s.bridgeUrl, `/projtrack/loops/${id}/reopen`, s, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...body,
+          client_op_id: body.client_op_id ?? generateClientOpId('loop_unsnooze'),
+        }),
+      }),
+
+    resolve: (s: Settings, id: number, body: ResolveLoopRequest) =>
+      request<LoopMutationResponse>(s.bridgeUrl, `/projtrack/loops/${id}/resolve`, s, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...body,
+          client_op_id: body.client_op_id ?? generateClientOpId('loop_resolve'),
+        }),
+      }),
+
+    dismiss: (s: Settings, id: number, body: DismissLoopRequest) =>
+      request<LoopMutationResponse>(s.bridgeUrl, `/projtrack/loops/${id}/dismiss`, s, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...body,
+          client_op_id: body.client_op_id ?? generateClientOpId('loop_dismiss'),
+        }),
+      }),
+
+    reopen: (s: Settings, id: number, body: ReopenLoopRequest) =>
+      request<LoopMutationResponse>(s.bridgeUrl, `/projtrack/loops/${id}/reopen`, s, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...body,
+          client_op_id: body.client_op_id ?? generateClientOpId('loop_reopen'),
+        }),
+      }),
+
+    confirm: (s: Settings, id: number, body: ConfirmLoopActionRequest) =>
+      request<LoopConfirmation>(s.bridgeUrl, `/projtrack/loops/${id}/confirm`, s, {
+        method: 'POST',
+        body: JSON.stringify({
+          actor: 'app',
+          ...body,
+        }),
+      }),
+
+    revokeConfirm: (s: Settings, id: number, body: RevokeLoopConfirmRequest = {}) =>
+      request<RevokeLoopConfirmResponse>(
+        s.bridgeUrl,
+        `/projtrack/loops/${id}/confirm/revoke`,
+        s,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            actor: 'app',
+            ...body,
+          }),
+        }
+      ),
+
+    /**
+     * Execute a loop action through app-api.mjs's guarded loop-executor interception
+     * (`POST /projtrack/loops/:id/action`, OPEN-LOOPS-SPEC v8 §2.2 & §4.1).
+     * Never sends client `actor` or `resolves_loop` (server assigns `actor = 'app'`).
+     */
+    execute: (s: Settings, id: number, body: ExecuteLoopActionRequest) =>
+      request<ExecuteLoopActionResponse>(
+        s.bridgeUrl,
+        `/projtrack/loops/${id}/action`,
+        s,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            expected_version: body.expected_version,
+            client_op_id: body.client_op_id ?? generateClientOpId('loop_action'),
+            ...(body.action_id !== undefined ? { action_id: body.action_id } : {}),
+            ...(body.confirmation_token !== undefined
+              ? { confirmation_token: body.confirmation_token }
+              : {}),
+          }),
+        },
+        LOOP_EXECUTE_TIMEOUT_MS
+      ),
+
+    reconcile: (s: Settings, id: number, body: ReconcileLoopRequest) =>
+      request<LoopMutationResponse>(s.bridgeUrl, `/projtrack/loops/${id}/reconcile`, s, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...body,
+          client_op_id: body.client_op_id ?? generateClientOpId('loop_reconcile'),
+        }),
+      }),
+  },
 };
 
 export type UsageLimit = { name: string; used_percent: number; remaining_percent: number; resets_at: string | null; active?: boolean };

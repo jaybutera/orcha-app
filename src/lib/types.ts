@@ -43,6 +43,9 @@ export interface SummaryProject {
   running_tasks: Task[];
   open_tasks: Task[];
   task_counts: TaskCounts;
+  /** Additive Open Loops enrichment (OPEN-LOOPS-SPEC v8 §4.2). */
+  open_loops_count?: number;
+  open_loops?: OpenLoop[];
 }
 
 export interface Summary {
@@ -54,6 +57,11 @@ export interface Summary {
   running_tasks: number;
   queued_tasks: number;
   projects: SummaryProject[];
+  /** Additive Open Loops summary fields (OPEN-LOOPS-SPEC v8 §4.2). */
+  open_loops_count?: number;
+  snoozed_loops_count?: number;
+  uncertain_loops_count?: number;
+  open_loops?: OpenLoop[];
 }
 
 /** Base project row returned by POST /projects and PATCH /projects/:id (no `tasks` array). */
@@ -381,7 +389,18 @@ export interface FleetProject {
     unlinked_running_tasks?: number;
     archived_tasks?: number;
     archived_sessions?: number;
+    /** Additive Open Loops counts (OPEN-LOOPS-SPEC v8 §4.2). */
+    open_loops?: number;
+    snoozed_loops?: number;
+    uncertain_loops?: number;
+    open_loops_p0?: number;
   };
+  /** Additive Open Loops per-project list (OPEN-LOOPS-SPEC v8 §4.2). */
+  open_loops?: OpenLoop[];
+  /** Optional flat Open Loops enrichment aliases for forward/backward compatibility. */
+  open_loops_count?: number;
+  open_loops_p0_count?: number;
+  open_loops_top?: OpenLoop[];
 }
 
 export interface FleetTotals {
@@ -398,6 +417,11 @@ export interface FleetTotals {
   projects?: number;
   active_projects?: number;
   live_projects?: number;
+  /** Additive Open Loops fleet totals (OPEN-LOOPS-SPEC v8 §4.2). */
+  open_loops?: number;
+  snoozed_loops?: number;
+  uncertain_loops?: number;
+  open_loops_p0?: number;
 }
 
 export interface FleetResponse {
@@ -555,4 +579,273 @@ export interface ChatState {
   busy: boolean;
   muted: boolean;
   agents: { pane_id: string; label: string; agent_status: AgentStatus; cwd: string }[];
+}
+
+// ---------- Open Loops & Triage Queue (OPEN-LOOPS-SPEC v8) ----------
+
+export type LoopKind =
+  | 'blocked_prompt'
+  | 'ready_to_ship'
+  | 'awaiting_approval'
+  | 'awaiting_decision'
+  | 'needs_review'
+  | 'fyi';
+
+export type LoopState = 'open' | 'snoozed' | 'resolved' | 'dismissed';
+
+export type LoopListState = 'open' | 'snoozed' | 'active' | 'resolved' | 'dismissed' | 'all';
+
+export type LoopSource = 'orchestrator' | 'watcher' | 'user' | 'system';
+
+export type LoopPriority = 0 | 1 | 2 | 3;
+
+export type LoopActionType = 'prompt' | 'keys' | 'resolve' | 'dismiss' | 'snooze' | 'reply';
+
+export type LoopApprovedKey = 'Escape' | 'C-c';
+
+export type LoopActor = 'telegram' | 'app' | 'api' | 'system';
+
+export type LoopRunStatus =
+  | 'claimed'
+  | 'dispatching'
+  | 'succeeded'
+  | 'conflict'
+  | 'failed_before_delivery'
+  | 'unknown'
+  | 'reconciled';
+
+export type LoopReconcileOutcome = 'delivered' | 'retry_ready';
+
+export interface LoopActionPayload {
+  text?: string;
+  keys?: string[];
+  minutes?: number;
+  until?: string;
+  placeholder?: string;
+  note?: string;
+}
+
+export interface LoopAction {
+  id: string;
+  label: string;
+  type: LoopActionType;
+  payload: LoopActionPayload;
+  confirm?: boolean;
+  requires_confirmation?: boolean;
+  resolves_loop?: boolean;
+}
+
+export interface LoopRun {
+  id: number;
+  loop_id?: number;
+  action_id: string;
+  action_type: LoopActionType | string;
+  status: LoopRunStatus;
+  detail: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LoopConfirmation {
+  token: string;
+  loop_id: number;
+  loop_version: number;
+  action_id: string;
+  payload_sha256?: string;
+  actor?: Exclude<LoopActor, 'system'>;
+  expires_at: string;
+  action?: LoopAction;
+  created_at?: string;
+}
+
+export interface OpenLoop {
+  id: number;
+  project_id: number;
+  project_name?: string | null;
+  task_id: number | null;
+  task_status?: TaskStatus | null;
+  machine: string | null;
+  pane_id: string | null;
+  pane_ref: string;
+  bridge_pane_id: string | null;
+  terminal_id: string | null;
+  provider: 'claude' | 'codex' | 'agy' | null;
+  agent_session_id: string | null;
+  occupancy_seq: number | null;
+  guard: PanePreconditions;
+  guard_complete: boolean;
+  kind: LoopKind;
+  state: LoopState;
+  effective_state: LoopState;
+  priority: LoopPriority;
+  stale: boolean;
+  headline: string;
+  question: string;
+  suggested_actions: LoopAction[];
+  active_run: LoopRun | null;
+  dedup_key: string | null;
+  blocked_episode_id: string | null;
+  snooze_until: string | null;
+  version: number;
+  source: LoopSource;
+  resolution_note: string;
+  telegram_chat_id: number | null;
+  telegram_thread_id: number | null;
+  created_at: string;
+  updated_at: string;
+  resolved_at: string | null;
+}
+
+export interface LoopListResponse {
+  loops: OpenLoop[];
+  count: number;
+  total_open: number;
+  total_snoozed: number;
+  total_uncertain: number;
+  next_cursor: string | null;
+  generated_at: string;
+  passive: boolean;
+}
+
+export interface LoopListQuery {
+  state?: LoopListState;
+  project_id?: number;
+  task_id?: number;
+  machine?: string;
+  telegram_thread_id?: number;
+  cursor?: string;
+  limit?: number;
+}
+
+export interface LoopProtectionResponse {
+  complete: boolean;
+  passive: boolean;
+  machine?: string | null;
+  generated_at: string;
+  protected_count: number;
+  oldest_active_created_at: string | null;
+  unresolved_delivery_count: number;
+  task_ids: number[];
+  terminals: string[];
+  sessions: string[];
+  recently_resolved: {
+    by_task_id: Record<string, string>;
+    by_terminal: Record<string, string>;
+    by_session: Record<string, string>;
+  };
+}
+
+export interface CreateLoopRequest {
+  project_id: number;
+  task_id?: number | null;
+  machine?: string | null;
+  pane_id?: string | null;
+  pane_ref?: string;
+  terminal_id?: string | null;
+  provider?: 'claude' | 'codex' | 'agy' | null;
+  agent_session_id?: string | null;
+  occupancy_seq?: number | null;
+  kind: LoopKind;
+  priority?: LoopPriority;
+  headline: string;
+  question: string;
+  suggested_actions?: LoopAction[];
+  dedup_key?: string | null;
+  blocked_episode_id?: string | null;
+  source?: LoopSource;
+  reopen_if_snoozed?: boolean;
+  telegram_chat_id?: number | null;
+  telegram_thread_id?: number | null;
+  client_op_id?: string;
+}
+
+export interface CreateLoopResponse {
+  deduplicated?: boolean;
+  loop: OpenLoop;
+}
+
+export interface PatchLoopRequest {
+  expected_version: number;
+  client_op_id?: string;
+  headline?: string;
+  question?: string;
+  priority?: LoopPriority;
+  kind?: LoopKind;
+  suggested_actions?: LoopAction[];
+  blocked_episode_id?: string | null;
+  resolution_note?: string;
+}
+
+export interface SnoozeLoopRequest {
+  expected_version: number;
+  client_op_id?: string;
+  minutes?: number;
+  until?: string;
+}
+
+export interface ResolveLoopRequest {
+  expected_version: number;
+  client_op_id?: string;
+  note?: string;
+}
+
+export interface DismissLoopRequest {
+  expected_version: number;
+  client_op_id?: string;
+  note?: string;
+}
+
+export interface ReopenLoopRequest {
+  expected_version: number;
+  client_op_id?: string;
+}
+
+export interface ConfirmLoopActionRequest {
+  expected_version: number;
+  action_id: string;
+  actor?: Exclude<LoopActor, 'system'>;
+}
+
+export interface RevokeLoopConfirmRequest {
+  token?: string;
+  action_id?: string;
+  actor?: Exclude<LoopActor, 'system'>;
+}
+
+export interface RevokeLoopConfirmResponse {
+  ok: boolean;
+  revoked?: number;
+}
+
+export interface ExecuteLoopActionRequest {
+  expected_version: number;
+  client_op_id?: string;
+  action_id?: string;
+  confirmation_token?: string;
+}
+
+export interface ExecuteLoopActionResponse {
+  ok: boolean;
+  idempotent_replay?: boolean;
+  reconciled?: boolean;
+  delivery_uncertain?: boolean;
+  error?: string;
+  code?: string;
+  run?: LoopRun | null;
+  loop?: OpenLoop | null;
+}
+
+export interface ReconcileLoopRequest {
+  expected_version: number;
+  client_op_id?: string;
+  run_id: number;
+  outcome: LoopReconcileOutcome;
+  note?: string;
+}
+
+export interface LoopMutationResponse {
+  ok?: boolean;
+  idempotent_replay?: boolean;
+  loop: OpenLoop;
+  run?: LoopRun | null;
 }

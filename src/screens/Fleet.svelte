@@ -38,6 +38,7 @@
     paneProviderLabel,
     projectHosts,
     projectLiveStats,
+    projectOpenLoopStats,
     projectRoutingBadge,
     workspaceMatchesFilters,
     workspaceSuggestion,
@@ -56,12 +57,14 @@
     onOpenProject,
     onOpenPane,
     onOpenSession,
+    onOpenInbox,
     selectedProjectId,
     selectedPaneId,
   }: {
     onOpenProject: (id: number) => void;
     onOpenPane: (pane: FleetPane) => void;
     onOpenSession: (paneId: string) => void;
+    onOpenInbox?: (projectId?: number) => void;
     selectedProjectId?: number;
     selectedPaneId?: string;
   } = $props();
@@ -150,8 +153,16 @@
       live_panes: 0,
       offline_panes: 0,
       unsorted_workspaces: 0,
+      open_loops: 0,
+      snoozed_loops: 0,
+      uncertain_loops: 0,
     };
   });
+
+  function jumpToProjectInbox(projectId?: number) {
+    if (onOpenInbox) onOpenInbox(projectId);
+    else app.openInbox(projectId ?? null);
+  }
 
   const PROVIDER_PILLS: { key: ProviderFilter; label: string }[] = [
     { key: 'agents', label: 'Agents' },
@@ -332,6 +343,15 @@
     if (now && !wasVisible) void load(true);
     wasVisible = now;
   });
+
+  let lastLoopSyncRev = app.loopsSyncRevision;
+  $effect(() => {
+    const rev = app.loopsSyncRevision;
+    if (rev !== lastLoopSyncRev) {
+      lastLoopSyncRev = rev;
+      if (app.visible && !app.fleetLegacyFallback) void load(true);
+    }
+  });
 </script>
 
 <Header
@@ -352,6 +372,12 @@
         {#if totals.queued > 0}
           <span class="sep"> · </span>
           <span>{totals.queued} queued</span>
+        {/if}
+        {#if (totals.open_loops ?? 0) > 0}
+          <span class="sep"> · </span>
+          <span class="loops-txt">
+            {totals.open_loops} open {totals.open_loops === 1 ? 'loop' : 'loops'}
+          </span>
         {/if}
         {#if (totals.cached_offline_blocked ?? 0) > 0}
           <span class="sep"> · </span>
@@ -540,6 +566,7 @@
 
 {#snippet projectCard(p: FleetProject)}
   {@const stats = projectLiveStats(p, fleetMachines)}
+  {@const loopStats = projectOpenLoopStats(p, app.loopsKnown ? app.openLoops : undefined)}
   {@const hosts = projectHosts(p)}
   {@const routing = projectRoutingBadge(p, fleetMachines, app.machines)}
   {@const matchedPanes = filteredProjectPanes(p, hostFilter, providerFilter, fleetMachines)}
@@ -553,7 +580,7 @@
   <article
     class="card"
     class:selected={selectedProjectId === p.id}
-    class:attention={stats.blocked > 0}
+    class:attention={stats.blocked > 0 || loopStats.p0Count > 0}
     class:offline-card={stats.allOffline}
     class:dead={p.status === 'dead'}
     data-testid="fleet-project-card"
@@ -593,6 +620,38 @@
         </div>
       {/if}
     </button>
+
+    {#if loopStats.openCount > 0 || loopStats.uncertainCount > 0}
+      <div class="loop-pill-row">
+        <button
+          type="button"
+          class="loop-pill"
+          class:urgent={loopStats.p0Count > 0 || loopStats.uncertainCount > 0}
+          data-testid="fleet-project-loops-pill"
+          data-project-id={p.id}
+          onclick={() => jumpToProjectInbox(p.id)}
+        >
+          <span class="loop-pill-icon"><Icon name="inbox" size={13} /></span>
+          <span class="loop-pill-count">
+            {#if loopStats.openCount > 0}
+              {loopStats.openCount} open {loopStats.openCount === 1 ? 'loop' : 'loops'}
+            {:else}
+              Uncertain loop
+            {/if}
+          </span>
+          {#if loopStats.p0Count > 0}
+            <span class="loop-pill-p0">{loopStats.p0Count} P0</span>
+          {/if}
+          {#if loopStats.uncertainCount > 0}
+            <span class="loop-pill-uncertain">Reconcile</span>
+          {/if}
+          {#if loopStats.topLoops[0]?.headline}
+            <span class="loop-pill-top">{loopStats.topLoops[0].headline}</span>
+          {/if}
+          <span class="loop-pill-chev"><Icon name="forward" size={13} /></span>
+        </button>
+      </div>
+    {/if}
 
     {#if agentPanes.length > 0 || (shellPanes.length > 0 && showShellsInline)}
       <div class="pane-list">
@@ -878,6 +937,10 @@
     color: var(--c-alert);
     font-weight: 600;
   }
+  .loops-txt {
+    color: var(--accent);
+    font-weight: 600;
+  }
   .muted-txt {
     color: var(--t-tertiary);
   }
@@ -1058,6 +1121,78 @@
   .host-chip.off {
     color: var(--t-tertiary);
     opacity: 0.8;
+  }
+  .loop-pill-row {
+    padding: 0 14px 10px;
+  }
+  .loop-pill {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 32px;
+    padding: 4px 10px;
+    border-radius: var(--r-chip);
+    background: color-mix(in srgb, var(--accent) 12%, var(--surface-2));
+    border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+    color: var(--t-primary);
+    font-size: 12px;
+    font-weight: 600;
+    text-align: left;
+  }
+  .loop-pill.urgent {
+    background: color-mix(in srgb, var(--c-alert) 12%, var(--surface-2));
+    border-color: color-mix(in srgb, var(--c-alert) 42%, transparent);
+  }
+  .loop-pill:active {
+    opacity: 0.85;
+  }
+  .loop-pill-icon {
+    display: flex;
+    color: var(--accent);
+    flex: none;
+  }
+  .loop-pill.urgent .loop-pill-icon {
+    color: var(--c-alert);
+  }
+  .loop-pill-count {
+    flex: none;
+  }
+  .loop-pill-p0 {
+    flex: none;
+    font-size: 10.5px;
+    line-height: 15px;
+    padding: 0 5px;
+    border-radius: 5px;
+    background: var(--c-alert);
+    color: #fff;
+    font-weight: 700;
+  }
+  .loop-pill-uncertain {
+    flex: none;
+    font-size: 10.5px;
+    line-height: 15px;
+    padding: 0 5px;
+    border-radius: 5px;
+    background: color-mix(in srgb, var(--c-wait) 22%, transparent);
+    border: 1px solid color-mix(in srgb, var(--c-wait) 45%, transparent);
+    color: var(--c-wait);
+    font-weight: 700;
+  }
+  .loop-pill-top {
+    flex: 1;
+    min-width: 0;
+    font-weight: 400;
+    color: var(--t-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .loop-pill-chev {
+    flex: none;
+    display: flex;
+    color: var(--t-tertiary);
+    margin-left: auto;
   }
   .pane-list {
     border-top: 1px solid var(--hairline);
