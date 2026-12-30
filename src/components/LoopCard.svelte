@@ -26,6 +26,7 @@
   let {
     loop,
     busy = false,
+    capabilityLoading = false,
     onSnooze,
     onUnsnooze,
     onResolve,
@@ -38,6 +39,7 @@
   }: {
     loop: OpenLoop;
     busy?: boolean;
+    capabilityLoading?: boolean;
     onSnooze: (loop: OpenLoop, minutes: number) => void;
     onUnsnooze: (loop: OpenLoop) => void;
     onResolve: (loop: OpenLoop) => void;
@@ -105,6 +107,7 @@
       fleet: app.fleet,
       machines: app.machines,
       socketOnlyMachines: app.socketOnlyMachines,
+      capabilityLoading,
     })
   );
   const visibleSuggestedActions = $derived(
@@ -121,6 +124,7 @@
   function actionDisabled(action: LoopAction): boolean {
     if (controlsDisabled) return true;
     if (isPaneMutatingAction(action) && !loop.guard_complete) return true;
+    if (action.type === 'prompt' && (promptSupport.pending || !promptSupport.supported)) return true;
     return false;
   }
 </script>
@@ -255,6 +259,7 @@
         {#each visibleSuggestedActions as action (action.id)}
           {@const needsConfirm = loopRequiresConfirmation(action)}
           {@const paneAction = isPaneMutatingAction(action)}
+          {@const promptPending = action.type === 'prompt' && Boolean(promptSupport.pending)}
           <button
             type="button"
             class="btn suggested"
@@ -262,15 +267,20 @@
             disabled={actionDisabled(action)}
             title={paneAction && !loop.guard_complete
               ? 'Pane guard identity is incomplete — open the session to inspect'
-              : needsConfirm
-                ? 'Opens full payload review before sending'
-                : action.label}
+              : promptPending
+                ? promptSupport.reason || 'Checking remote machine transport capability…'
+                : needsConfirm
+                  ? 'Opens full payload review before sending'
+                  : action.label}
             data-testid="loop-suggested-action"
             data-action-id={action.id}
+            data-capability-pending={promptPending ? 'true' : undefined}
             onclick={() => onTriggerAction(loop, action)}
           >
             <span>{action.label}</span>
-            {#if needsConfirm}
+            {#if promptPending}
+              <span class="confirm-tag">Checking…</span>
+            {:else if needsConfirm}
               <span class="confirm-tag">Review</span>
             {/if}
           </button>

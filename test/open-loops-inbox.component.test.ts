@@ -1683,4 +1683,158 @@ describe('Astra Phase 3 Audit Regression Suite (§7 P0, P1, P2)', () => {
       screen.getAllByTestId('loop-suggested-action').map((a) => a.getAttribute('data-action-id'))
     ).toEqual(['abort']);
   });
+
+  it('Final P1.5 probe: cold-mounted Inbox (app.fleet === null) & hub switch populate Fleet/machines, keep remote prompt pending while loading, and suppress socket-only prompt before /confirm', async () => {
+    // Start completely cold: app.fleet === null, app.machines === []
+    app.fleet = null;
+    app.setMachines([]);
+    app.settings = { ...app.settings, bridgeUrl: 'http://hub-a.local:17988', token: 'tok-a' };
+
+    const socketLoopA = makeLoop({
+      id: 1301,
+      task_id: 390,
+      machine: 'mini',
+      bridge_pane_id: 'mini/w3:p1',
+      guard_complete: true,
+      suggested_actions: [
+        { id: 'ship', label: 'Ship It', type: 'prompt', payload: { text: 'Merge on mini' } },
+        { id: 'abort', label: 'Interrupt', type: 'keys', payload: { keys: ['Escape'] } },
+      ],
+    });
+
+    const deferredFleetA = deferred<FleetResponse>();
+    const deferredMachinesA = deferred<{ machines: { name: string; reachable: boolean; label: string }[] }>();
+
+    const realSocketFleetA: FleetResponse = {
+      generated_at: '2026-12-30T06:50:00Z',
+      hub_machine: 'macbook',
+      totals: { working: 0, blocked: 0, queued: 0, open_loops: 1 },
+      machines: [
+        {
+          machine: 'macbook',
+          config_name: 'local',
+          is_hub: true,
+          reachable: true,
+          last_snapshot_status: 'complete',
+          last_complete_snapshot_at: '2026-12-30T06:49:00Z',
+          last_transport_ok_at: '2026-12-30T06:49:00Z',
+        },
+        {
+          machine: 'mini',
+          config_name: 'mini',
+          is_hub: false,
+          reachable: false,
+          last_snapshot_status: 'unreachable',
+          last_complete_snapshot_at: null,
+          last_transport_ok_at: null,
+        },
+      ],
+      projects: [],
+      unsorted_workspaces: [],
+    };
+
+    const socketLoopB = makeLoop({
+      id: 1302,
+      task_id: 491,
+      machine: 'worker-sock',
+      bridge_pane_id: 'worker-sock/w2:p1',
+      guard_complete: true,
+      suggested_actions: [
+        { id: 'ship', label: 'Ship It', type: 'prompt', payload: { text: 'Merge on worker-sock' } },
+        { id: 'abort', label: 'Interrupt', type: 'keys', payload: { keys: ['Escape'] } },
+      ],
+    });
+
+    const realSocketFleetB: FleetResponse = {
+      generated_at: '2026-12-30T06:52:00Z',
+      hub_machine: 'hub-b',
+      totals: { working: 0, blocked: 0, queued: 0, open_loops: 1 },
+      machines: [
+        {
+          machine: 'hub-b',
+          config_name: 'local',
+          is_hub: true,
+          reachable: true,
+          last_snapshot_status: 'complete',
+          last_complete_snapshot_at: '2026-12-30T06:51:00Z',
+          last_transport_ok_at: '2026-12-30T06:51:00Z',
+        },
+        {
+          machine: 'worker-sock',
+          config_name: 'worker-sock',
+          is_hub: false,
+          reachable: false,
+          last_snapshot_status: 'unreachable',
+          last_complete_snapshot_at: null,
+          last_transport_ok_at: null,
+        },
+      ],
+      projects: [],
+      unsorted_workspaces: [],
+    };
+
+    listLoopsMock.mockImplementation(async (s: { bridgeUrl: string }) => {
+      if (s.bridgeUrl === 'http://hub-b.local:17988') return sampleListResponse([socketLoopB]);
+      return sampleListResponse([socketLoopA]);
+    });
+    fleetMock.mockImplementation((s: { bridgeUrl: string }) => {
+      if (s.bridgeUrl === 'http://hub-b.local:17988') return Promise.resolve(realSocketFleetB);
+      return deferredFleetA.promise;
+    });
+    machinesMock.mockImplementation((s: { bridgeUrl: string }) => {
+      if (s.bridgeUrl === 'http://hub-b.local:17988') {
+        return Promise.resolve({
+          machines: [
+            { name: 'local', reachable: true, label: 'hub-b' },
+            { name: 'worker-sock', reachable: true, label: 'worker-sock' },
+          ],
+        });
+      }
+      return deferredMachinesA.promise;
+    });
+
+    render(Inbox);
+    await flush();
+
+    // 1. While Fleet + /machines are still loading, Inbox fetched them and 'ship' is pending & disabled (non-clickable)
+    expect(fleetMock).toHaveBeenCalledTimes(1);
+    expect(machinesMock).toHaveBeenCalledTimes(1);
+    const pendingShipBtn = screen
+      .getAllByTestId('loop-suggested-action')
+      .find((a) => a.getAttribute('data-action-id') === 'ship') as HTMLButtonElement;
+    expect(pendingShipBtn.disabled).toBe(true);
+    expect(pendingShipBtn.getAttribute('data-capability-pending')).toBe('true');
+
+    // Attempting to click while pending MUST NOT invoke /confirm
+    await fireEvent.click(pendingShipBtn);
+    await flush();
+    expect(confirmLoopMock).not.toHaveBeenCalled();
+
+    // 2. Resolve real Hub A Fleet + /machines wire responses -> 'ship' is immediately hidden, /confirm still 0!
+    deferredFleetA.resolve(realSocketFleetA);
+    deferredMachinesA.resolve({
+      machines: [
+        { name: 'local', reachable: true, label: 'macbook' },
+        { name: 'mini', reachable: true, label: 'mini' },
+      ],
+    });
+    await flush();
+
+    expect(
+      screen.getAllByTestId('loop-suggested-action').map((a) => a.getAttribute('data-action-id'))
+    ).toEqual(['abort']);
+    expect(screen.getByTestId('socket-remote-prompt-note')).toBeTruthy();
+    expect(confirmLoopMock).not.toHaveBeenCalled();
+
+    // 3. Switch hubs while Inbox is active -> clears caches, re-fetches Hub B Fleet + /machines, suppresses Hub B socket prompt!
+    await app.updateSettings({ bridgeUrl: 'http://hub-b.local:17988', token: 'tok-b' });
+    await flush();
+
+    expect(app.fleet?.hub_machine).toBe('hub-b');
+    expect(
+      screen.getAllByTestId('loop-suggested-action').map((a) => a.getAttribute('data-action-id'))
+    ).toEqual(['abort']);
+    expect(screen.getByTestId('socket-remote-prompt-note').textContent).toContain('worker-sock');
+    expect(confirmLoopMock).not.toHaveBeenCalled();
+  });
 });

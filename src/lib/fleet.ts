@@ -990,8 +990,10 @@ export function isLoopPromptSupported(
     fleet?: FleetResponse | null;
     machines?: readonly Machine[];
     socketOnlyMachines?: Readonly<Record<string, boolean>>;
+    /** True while initial Fleet / machines capability metadata is still loading (Audit P1.5). */
+    capabilityLoading?: boolean;
   }
-): { supported: boolean; reason?: string } {
+): { supported: boolean; pending?: boolean; reason?: string } {
   if (loop.capabilities?.prompt === false) {
     return {
       supported: false,
@@ -1069,6 +1071,16 @@ export function isLoopPromptSupported(
     ) {
       return { supported: false, reason: socketReason };
     }
+  }
+
+  // While initial Fleet/machines metadata is loading for a linked remote task without
+  // authoritative loop-level capability fields, keep prompt actions pending/non-clickable (Audit P1.5).
+  if (ctx?.capabilityLoading && (!fleetMach || !bridgeMach)) {
+    return {
+      supported: true,
+      pending: true,
+      reason: 'Checking remote machine transport capability…',
+    };
   }
 
   return { supported: true };

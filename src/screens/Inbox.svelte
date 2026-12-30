@@ -26,9 +26,11 @@
   import { app } from '../lib/store.svelte';
   import {
     apiFailureText,
+    bridge,
     generateClientOpId,
     isActionInFlightError,
     isDeliveryUncertainError,
+    isFleetUnsupportedError,
     isLoopStateChangedError,
     isLoopsUnsupportedError,
     isPaneBlockedDialogError,
@@ -37,6 +39,7 @@
   } from '../lib/api';
   import {
     fleetMachineLabel,
+    isLoopPromptSupported,
     loopEffectiveState,
     loopRequiresConfirmation,
     sortLoopsForTriage,
@@ -71,6 +74,7 @@
   let loading = $state(!app.loopsKnown);
   let loadingMore = $state(false);
   let refreshing = $state(false);
+  let capabilityLoading = $state(!app.fleet && !app.fleetLegacyFallback);
   let error = $state<string | null>(null);
   let busyLoopIds = $state<Record<number, boolean>>({});
 
@@ -97,6 +101,7 @@
   let confirmGen = 0;
   let loadSeq = 0;
   let paginationGen = 0;
+  let capabilitySeq = 0;
   let mountedConnGen = app.connectionGeneration;
   const revokedTokenKeys = new Set<string>();
 
@@ -107,6 +112,84 @@
   function invalidatePagination() {
     paginationGen += 1;
     loadingMore = false;
+  }
+
+  /**
+   * Populate Fleet & bridge `/machines` capability metadata whenever Inbox mounts with
+   * an empty Fleet/machines cache or switches hubs (Audit P1.5). Guarded by
+   * `connectionGeneration` so delayed responses from a prior hub are always dropped.
+   */
+  async function ensureCapabilityMetadata(expectedConnGen = app.connectionGeneration) {
+    const needFleet =
+      !app.fleet && !app.fleetLegacyFallback && typeof projtrack.fleet === 'function';
+    const needMachines =
+      app.machines.length === 0 && typeof bridge.machines === 'function';
+    if (!needFleet && !needMachines) {
+      capabilityLoading = false;
+      return;
+    }
+
+    const reqCapSeq = ++capabilitySeq;
+    const reqSettings = { ...app.settings };
+    capabilityLoading = true;
+    try {
+      const tasks: Promise<void>[] = [];
+      if (needFleet) {
+        tasks.push(
+          Promise.resolve(projtrack.fleet(reqSettings))
+            .then((f) => {
+              if (
+                !destroyed &&
+                expectedConnGen === app.connectionGeneration &&
+                f &&
+                typeof f === 'object'
+              ) {
+                app.setFleet(f, expectedConnGen);
+              }
+            })
+            .catch((e) => {
+              if (
+                !destroyed &&
+                expectedConnGen === app.connectionGeneration &&
+                isFleetUnsupportedError(e)
+              ) {
+                app.enableLegacyFleetFallback(expectedConnGen);
+              }
+            })
+        );
+      }
+      if (needMachines) {
+        tasks.push(
+          Promise.resolve(bridge.machines(reqSettings))
+            .then((m) => {
+              if (
+                !destroyed &&
+                expectedConnGen === app.connectionGeneration &&
+                m &&
+                typeof m === 'object'
+              ) {
+                app.setMachines(
+                  m.machines ?? [],
+                  {
+                    capabilities: m.capabilities,
+                    features: m.features,
+                    multi_machine_tabs: m.multi_machine_tabs,
+                  },
+                  expectedConnGen
+                );
+              }
+            })
+            .catch(() => {
+              // Best-effort bridge /machines fetch; runtime 501 fallback still protects actions.
+            })
+        );
+      }
+      await Promise.all(tasks);
+    } finally {
+      if (!destroyed && reqCapSeq === capabilitySeq && expectedConnGen === app.connectionGeneration) {
+        capabilityLoading = false;
+      }
+    }
   }
 
   const p0Count = $derived(
@@ -635,6 +718,17 @@
     // Never replace or prepare another confirmation while an execution is actively submitting (Audit P0.1).
     if (confirmDraft?.submitting) return;
 
+    // Never allow invoking /confirm on a prompt whose capability is unsupported or still loading (Audit P1.5).
+    if (action.type === 'prompt') {
+      const promptSupport = isLoopPromptSupported(loop, {
+        fleet: app.fleet,
+        machines: app.machines,
+        socketOnlyMachines: app.socketOnlyMachines,
+        capabilityLoading,
+      });
+      if (!promptSupport.supported || promptSupport.pending) return;
+    }
+
     if (action.type === 'reply') {
       openTarget(loop);
       return;
@@ -1032,6 +1126,7 @@
         }
       }
       busyLoopIds = {};
+      void ensureCapabilityMetadata(nextGen);
       resetScopeAndLoad();
     }
   });
@@ -1046,6 +1141,7 @@
       return false;
     });
 
+    void ensureCapabilityMetadata(app.connectionGeneration);
     void load();
     const timer = setInterval(() => {
       if (app.visible && !app.loopsUnsupported) void load(true);
@@ -1215,6 +1311,7 @@
           <LoopCard
             {loop}
             busy={!!busyLoopIds[loop.id] || Boolean(confirmDraft?.submitting)}
+            {capabilityLoading}
             onSnooze={handleSnooze}
             onUnsnooze={handleUnsnooze}
             onResolve={(l) => void handleResolve(l)}

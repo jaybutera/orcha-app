@@ -171,11 +171,15 @@
       try {
         const m = await bridge.machines(reqSettings);
         if (reqConnGen !== app.connectionGeneration) return;
-        app.setMachines(m.machines ?? [], {
-          capabilities: m.capabilities,
-          features: m.features,
-          multi_machine_tabs: m.multi_machine_tabs,
-        });
+        app.setMachines(
+          m.machines ?? [],
+          {
+            capabilities: m.capabilities,
+            features: m.features,
+            multi_machine_tabs: m.multi_machine_tabs,
+          },
+          reqConnGen
+        );
       } catch {
         // Older bridges without /machines still resolve machines named by panes.
       }

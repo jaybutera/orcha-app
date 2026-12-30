@@ -581,6 +581,25 @@ describe('Phase 3 Fleet Open Loop enrichment, triage sorting & AppStore sync', (
     expect(
       isLoopPromptSupported(plainRemoteTask, { socketOnlyMachines: { mini: true } }).supported
     ).toBe(false);
+
+    // While capability metadata is loading and loop has no authoritative capability, prompt is pending
+    expect(
+      isLoopPromptSupported(plainRemoteTask, { fleet: null, machines: [], capabilityLoading: true })
+    ).toMatchObject({ supported: true, pending: true });
+
+    // Authoritative loop-level capabilities.prompt resolves immediately even while capabilityLoading is true
+    expect(
+      isLoopPromptSupported(
+        makeLoop({ task_id: 390, machine: 'mini', capabilities: { prompt: false } }),
+        { fleet: null, machines: [], capabilityLoading: true }
+      )
+    ).toMatchObject({ supported: false });
+    expect(
+      isLoopPromptSupported(
+        makeLoop({ task_id: 390, machine: 'mini', capabilities: { prompt: true } }),
+        { fleet: null, machines: [], capabilityLoading: true }
+      )
+    ).toEqual({ supported: true });
   });
 
   it('drops stale background snapshots after a newer mutation or hub switch (P1.1 & P2.1)', async () => {

@@ -516,9 +516,13 @@ class AppStore {
     this.panesKnown = true;
   }
 
-  setMachines(machines: Machine[], meta: MachinesMeta | null = null) {
+  setMachines(machines: Machine[], meta: MachinesMeta | null = null, expectedConnGen?: number): boolean {
+    if (expectedConnGen !== undefined && expectedConnGen !== this.connectionGeneration) {
+      return false;
+    }
     this.machines = machines;
     this.machinesMeta = meta;
+    return true;
   }
 
   async init() {
