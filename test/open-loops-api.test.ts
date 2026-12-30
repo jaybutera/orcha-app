@@ -520,6 +520,67 @@ describe('Phase 3 Fleet Open Loop enrichment, triage sorting & AppStore sync', (
     expect(isLoopPromptSupported(httpRemoteTask, { fleet: fleetWithSocketMachine }).supported).toBe(
       true
     );
+
+    // Real current backend wire shape (loops.py + fleet.py + app-api.mjs without extension fields):
+    // socket-only worker is reachable via /machines while HTTP /topology sync is unreachable with null timestamps
+    const realWireFleet: FleetResponse = {
+      generated_at: '2026-12-30T06:00:00Z',
+      hub_machine: 'macbook',
+      totals: { working: 0, blocked: 0, queued: 0 },
+      machines: [
+        {
+          machine: 'macbook',
+          config_name: 'local',
+          is_hub: true,
+          reachable: true,
+          last_snapshot_status: 'complete',
+          last_complete_snapshot_at: '2026-12-30T05:59:00Z',
+          last_transport_ok_at: '2026-12-30T05:59:00Z',
+        },
+        {
+          machine: 'mini',
+          config_name: 'mini',
+          is_hub: false,
+          reachable: false,
+          last_snapshot_status: 'unreachable',
+          last_complete_snapshot_at: null,
+          last_transport_ok_at: null,
+        },
+        {
+          machine: 'desktop',
+          config_name: 'desktop',
+          is_hub: false,
+          reachable: false,
+          last_snapshot_status: 'unreachable',
+          last_complete_snapshot_at: '2026-12-30T04:00:00Z',
+          last_transport_ok_at: '2026-12-30T04:00:00Z',
+        },
+      ],
+      projects: [],
+      unsorted_workspaces: [],
+    };
+    const bridgeMachines = [
+      { name: 'local', reachable: true, label: 'macbook' },
+      { name: 'mini', reachable: true, label: 'mini' },
+      { name: 'desktop', reachable: false, label: 'desktop' },
+    ];
+    const plainRemoteTask = makeLoop({ task_id: 390, machine: 'mini' });
+    expect(
+      isLoopPromptSupported(plainRemoteTask, { fleet: realWireFleet, machines: bridgeMachines })
+        .supported
+    ).toBe(false);
+
+    // A sleeping HTTP remote machine (with prior HTTP snapshot timestamps & bridge unreachable) is NOT flagged socket-only
+    const sleepingHttpTask = makeLoop({ task_id: 391, machine: 'desktop' });
+    expect(
+      isLoopPromptSupported(sleepingHttpTask, { fleet: realWireFleet, machines: bridgeMachines })
+        .supported
+    ).toBe(true);
+
+    // Runtime-learned socketOnlyMachines suppresses prompts immediately
+    expect(
+      isLoopPromptSupported(plainRemoteTask, { socketOnlyMachines: { mini: true } }).supported
+    ).toBe(false);
   });
 
   it('drops stale background snapshots after a newer mutation or hub switch (P1.1 & P2.1)', async () => {

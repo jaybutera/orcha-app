@@ -93,6 +93,8 @@ class AppStore {
   inboxProjectFilter = $state<number | null>(null);
   /** Monotonic revision bumped after loop mutations to trigger live cross-sync. */
   loopsSyncRevision = $state(0);
+  /** Remote machines learned to be socket-only via 501 `socket_remote_followup_unsupported` (Audit P1.5). */
+  socketOnlyMachines = $state<Record<string, boolean>>({});
   /** Monotonic generation incremented whenever bridgeUrl or bearer token changes (Audit P1.1). */
   connectionGeneration = $state(0);
   /** Monotonic epoch guarding global Open Loops snapshot writes against stale background polls (Audit P2.1). */
@@ -311,7 +313,10 @@ class AppStore {
     return m ? m.reachable === false : false;
   }
 
-  setFleet(data: FleetResponse) {
+  setFleet(data: FleetResponse, expectedConnGen?: number): boolean {
+    if (expectedConnGen !== undefined && expectedConnGen !== this.connectionGeneration) {
+      return false;
+    }
     this.fleet = data;
     this.fleetLegacyFallback = false;
     // Hydrate Open Loops counts from Fleet enrichment before the first loops poll lands.
@@ -326,6 +331,17 @@ class AppStore {
       this.openLoopsTotal = data.totals.open_loops ?? 0;
       this.snoozedLoopsTotal = data.totals.snoozed_loops ?? 0;
       this.uncertainLoopsTotal = data.totals.uncertain_loops ?? 0;
+    }
+    return true;
+  }
+
+  /** Record a remote machine as socket-only after 501 `socket_remote_followup_unsupported` (Audit P1.5). */
+  markMachineSocketOnly(machine: string | null | undefined, expectedConnGen?: number) {
+    if (!machine?.trim()) return;
+    if (expectedConnGen !== undefined && expectedConnGen !== this.connectionGeneration) return;
+    const key = machine.trim();
+    if (!this.socketOnlyMachines[key]) {
+      this.socketOnlyMachines = { ...this.socketOnlyMachines, [key]: true };
     }
   }
 
@@ -453,6 +469,7 @@ class AppStore {
     this.loopsUpdatedAt = null;
     this.inboxProjectFilter = null;
     this.loopsSyncRevision = 0;
+    this.socketOnlyMachines = {};
     this.loopsSnapshotEpoch += 1;
   }
 
@@ -460,13 +477,17 @@ class AppStore {
    * Graceful legacy hub fallback when GET /projtrack/fleet returns 404/501.
    * Switches Fleet root to Phase 0 Sessions/Projects without losing navigation.
    */
-  enableLegacyFleetFallback() {
+  enableLegacyFleetFallback(expectedConnGen?: number): boolean {
+    if (expectedConnGen !== undefined && expectedConnGen !== this.connectionGeneration) {
+      return false;
+    }
     this.fleetLegacyFallback = true;
     this.fleet = null;
     if (this.stack[0]?.screen === 'fleet') {
       const tail = this.stack.slice(1);
       this.stack = [{ screen: 'sessions' }, ...tail];
     }
+    return true;
   }
 
   /** Pane lookup by id, rebuilt only when the pane list itself changes. */

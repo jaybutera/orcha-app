@@ -728,12 +728,14 @@
     if (verifyingTaskFleet) return;
     verifyingTaskFleet = true;
     taskFleetStatus = null;
+    const reqConnGen = app.connectionGeneration;
+    const reqSettings = { ...app.settings };
     try {
-      const next = await projtrack.fleet(app.settings);
-      if (destroyed) return;
-      app.setFleet(next);
+      const next = await projtrack.fleet(reqSettings);
+      if (destroyed || reqConnGen !== app.connectionGeneration) return;
+      app.setFleet(next, reqConnGen);
     } catch (e) {
-      if (destroyed) return;
+      if (destroyed || reqConnGen !== app.connectionGeneration) return;
       if (isFleetUnsupportedError(e)) {
         app.fleetLegacyFallback = true;
         taskFleetStatus =
@@ -832,10 +834,12 @@
         }
       }
       if (!app.fleetLegacyFallback && typeof projtrack.fleet === 'function') {
+        const reqConnGen = app.connectionGeneration;
+        const reqSettings = { ...app.settings };
         try {
-          const refreshed = await projtrack.fleet(app.settings);
-          if (destroyed) return;
-          app.setFleet(refreshed);
+          const refreshed = await projtrack.fleet(reqSettings);
+          if (destroyed || reqConnGen !== app.connectionGeneration) return;
+          app.setFleet(refreshed, reqConnGen);
           fleetCandidate = extractOccupantFromFleetPane(app.fleetPaneFor(paneIdValue));
         } catch {
           /* handled by strict live confirmation below */

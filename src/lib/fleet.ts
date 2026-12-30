@@ -974,16 +974,32 @@ export function extractOccupantFromLoop(loop?: OpenLoop | null): PaneOccupant | 
  * Capability-aware prompt check for socket-only remote linked tasks (OPEN-LOOPS-SPEC v8 §4.4,
  * Audit P1.5). Socket-only remotes lack the HTTP runner turn-marker endpoint required for
  * linked-task follow-up prompts, so `prompt` buttons must be hidden for those loops.
+ *
+ * Supports:
+ *  1. Explicit backend capability fields (`loop.capabilities.prompt`, `loop.remote_followup_supported`,
+ *     `loop.machine_transport`, `machine.transport`, `machine.features`)
+ *  2. Current backend wire shape (`projtrack/sync.py:453-459` + `fleet.py:179-194` + `app-api.mjs:425-436`):
+ *     a live socket-only worker is reachable via `/machines` while projtrack HTTP `/topology`
+ *     sync records `reachable: false`, `last_snapshot_status: 'unreachable'`, and zero HTTP
+ *     transport/snapshot timestamps (or `last_poll_err` naming socket transport).
+ *  3. Runtime-learned `socketOnlyMachines` populated on HTTP 501 `socket_remote_followup_unsupported`.
  */
 export function isLoopPromptSupported(
   loop: OpenLoop,
-  ctx?: { fleet?: FleetResponse | null; machines?: readonly Machine[] }
+  ctx?: {
+    fleet?: FleetResponse | null;
+    machines?: readonly Machine[];
+    socketOnlyMachines?: Readonly<Record<string, boolean>>;
+  }
 ): { supported: boolean; reason?: string } {
   if (loop.capabilities?.prompt === false) {
     return {
       supported: false,
       reason: 'Prompt actions are unavailable for this loop on its current machine transport.',
     };
+  }
+  if (loop.capabilities?.prompt === true || loop.remote_followup_supported === true) {
+    return { supported: true };
   }
   if (loop.task_id == null) return { supported: true };
 
@@ -993,39 +1009,66 @@ export function isLoopPromptSupported(
   const hubMachine = ctx?.fleet?.hub_machine?.trim();
   if (hubMachine && machine === hubMachine) return { supported: true };
 
+  const socketReason = `Prompt actions are hidden for linked tasks on socket-only remote machine "${machine}". Open the session directly to inspect.`;
+
   if (loop.remote_followup_supported === false || loop.machine_transport === 'socket') {
-    return {
-      supported: false,
-      reason: `Prompt actions are hidden for linked tasks on socket-only remote machine "${machine}". Open the session directly to inspect.`,
-    };
+    return { supported: false, reason: socketReason };
+  }
+  if (loop.machine_transport === 'http' || loop.machine_transport === 'local') {
+    return { supported: true };
+  }
+
+  if (ctx?.socketOnlyMachines?.[machine]) {
+    return { supported: false, reason: socketReason };
   }
 
   const fleetMach = ctx?.fleet?.machines?.find(
     (m) => m.machine === machine || m.config_name === machine
   );
   if (fleetMach?.is_hub) return { supported: true };
+
+  const bridgeMach = ctx?.machines?.find((m) => m.name === machine || m.label === machine);
+  if (bridgeMach?.is_hub) return { supported: true };
+
   if (
     fleetMach &&
     (fleetMach.transport === 'socket' ||
       (Array.isArray(fleetMach.features) && fleetMach.features.includes('socket_only')))
   ) {
-    return {
-      supported: false,
-      reason: `Prompt actions are hidden for linked tasks on socket-only remote machine "${machine}". Open the session directly to inspect.`,
-    };
+    return { supported: false, reason: socketReason };
+  }
+  if (fleetMach?.transport === 'http' || fleetMach?.transport === 'local') {
+    return { supported: true };
   }
 
-  const bridgeMach = ctx?.machines?.find((m) => m.name === machine || m.label === machine);
-  if (bridgeMach?.is_hub) return { supported: true };
   if (
     bridgeMach &&
     (bridgeMach.transport === 'socket' ||
       (Array.isArray(bridgeMach.features) && bridgeMach.features.includes('socket_only')))
   ) {
-    return {
-      supported: false,
-      reason: `Prompt actions are hidden for linked tasks on socket-only remote machine "${machine}". Open the session directly to inspect.`,
-    };
+    return { supported: false, reason: socketReason };
+  }
+  if (bridgeMach?.transport === 'http' || bridgeMach?.transport === 'local') {
+    return { supported: true };
+  }
+
+  // Real current backend wire shape detection (sync.py:453-459 + fleet.py:179-194 + app-api.mjs:425-436):
+  if (fleetMach) {
+    if (
+      typeof fleetMach.last_poll_err === 'string' &&
+      /transport\s+['"]?socket['"]?/i.test(fleetMach.last_poll_err)
+    ) {
+      return { supported: false, reason: socketReason };
+    }
+    if (
+      bridgeMach?.reachable === true &&
+      fleetMach.reachable === false &&
+      !fleetMach.last_transport_ok_at &&
+      !fleetMach.last_complete_snapshot_at &&
+      fleetMach.last_snapshot_status === 'unreachable'
+    ) {
+      return { supported: false, reason: socketReason };
+    }
   }
 
   return { supported: true };

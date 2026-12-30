@@ -75,6 +75,8 @@
   let busyLoopIds = $state<Record<number, boolean>>({});
 
   interface ConfirmDraft {
+    /** Immutable monotonic owner ID so execution continuations only ever touch their own draft (Audit P0.1). */
+    draftId: number;
     loop: OpenLoop;
     action: LoopAction;
     confirmation: LoopConfirmation;
@@ -91,10 +93,21 @@
 
   let confirmDraft = $state<ConfirmDraft | null>(null);
   let destroyed = false;
+  let nextDraftId = 0;
   let confirmGen = 0;
   let loadSeq = 0;
+  let paginationGen = 0;
   let mountedConnGen = app.connectionGeneration;
   const revokedTokenKeys = new Set<string>();
+
+  function hasSubmittingDraft(): boolean {
+    return Boolean(confirmDraft?.submitting);
+  }
+
+  function invalidatePagination() {
+    paginationGen += 1;
+    loadingMore = false;
+  }
 
   const p0Count = $derived(
     loops.filter((l) => loopEffectiveState(l) === 'open' && l.priority === 0).length
@@ -214,6 +227,8 @@
 
   async function load(quiet = false) {
     const reqSeq = ++loadSeq;
+    // Supersede any in-flight pagination and release Load More busy state immediately (Audit P1.3).
+    invalidatePagination();
     const reqStatus = statusFilter;
     const reqProject = projectFilter;
     const reqConnGen = app.connectionGeneration;
@@ -221,19 +236,46 @@
     const reqSettings = { ...app.settings };
     const reqSnap = app.beginLoopsSnapshot();
 
-    // Preserve expanded pagination window during quiet background refreshes (Audit P1.3).
-    const limit = quiet && loops.length > 50 ? Math.min(200, loops.length) : 50;
+    // Preserve expanded pagination windows (even >200 items) during quiet background refreshes (Audit P1.3).
+    const expandedTarget = quiet && loops.length > 50 ? loops.length : 0;
+    const pageLimit = expandedTarget > 0 ? Math.min(200, expandedTarget) : 50;
 
     if (quiet) refreshing = true;
     else if (loops.length === 0) loading = true;
 
     try {
-      const res = await projtrack.loops.list(reqSettings, {
+      let res = await projtrack.loops.list(reqSettings, {
         state: reqStatus,
         ...(reqProject !== null ? { project_id: reqProject } : {}),
-        limit,
+        limit: pageLimit,
       });
       if (destroyed || reqSeq !== loadSeq || reqScope !== currentScopeKey()) return;
+
+      let combinedLoops = [...(res.loops ?? [])];
+      let pageCount = 1;
+      const MAX_REFRESH_PAGES = 10;
+      while (
+        expandedTarget > 200 &&
+        combinedLoops.length < expandedTarget &&
+        res.next_cursor &&
+        pageCount < MAX_REFRESH_PAGES
+      ) {
+        const nextPage = await projtrack.loops.list(reqSettings, {
+          state: reqStatus,
+          ...(reqProject !== null ? { project_id: reqProject } : {}),
+          cursor: res.next_cursor,
+          limit: Math.min(200, expandedTarget - combinedLoops.length),
+        });
+        if (destroyed || reqSeq !== loadSeq || reqScope !== currentScopeKey()) return;
+        combinedLoops = [...combinedLoops, ...(nextPage.loops ?? [])];
+        res = {
+          ...nextPage,
+          loops: combinedLoops,
+          count: combinedLoops.length,
+        };
+        pageCount += 1;
+      }
+
       applyListResponse(res, {
         append: false,
         reqStatus,
@@ -263,6 +305,7 @@
 
   async function loadMore() {
     if (!nextCursor || loadingMore) return;
+    const reqPagGen = ++paginationGen;
     const reqSeq = loadSeq;
     const reqStatus = statusFilter;
     const reqProject = projectFilter;
@@ -280,8 +323,15 @@
         cursor: reqCursor,
         limit: 50,
       });
-      // Reject stale pagination responses if filters, scope, or hub changed in flight (Audit P1.3).
-      if (destroyed || reqSeq !== loadSeq || reqScope !== currentScopeKey()) return;
+      // Reject stale pagination responses if superseded by a refresh, scope switch, or hub switch (Audit P1.3).
+      if (
+        destroyed ||
+        reqPagGen !== paginationGen ||
+        reqSeq !== loadSeq ||
+        reqScope !== currentScopeKey()
+      ) {
+        return;
+      }
       applyListResponse(res, {
         append: true,
         reqStatus,
@@ -291,10 +341,18 @@
       });
       error = null;
     } catch (e) {
-      if (destroyed || reqSeq !== loadSeq || reqScope !== currentScopeKey()) return;
+      if (
+        destroyed ||
+        reqPagGen !== paginationGen ||
+        reqSeq !== loadSeq ||
+        reqScope !== currentScopeKey()
+      ) {
+        return;
+      }
       app.showToast(e instanceof Error ? e.message : 'Could not load more loops', 'alert');
     } finally {
-      if (reqSeq === loadSeq && reqScope === currentScopeKey()) {
+      // Only the current pagination owner releases `loadingMore` (Audit P1.3).
+      if (reqPagGen === paginationGen) {
         loadingMore = false;
       }
     }
@@ -324,16 +382,19 @@
     ) {
       try {
         const freshFleet = await projtrack.fleet(reqSettings);
-        if (expectedConnGen === app.connectionGeneration) {
-          app.setFleet(freshFleet);
-        }
+        app.setFleet(freshFleet, expectedConnGen);
       } catch {
         // Best-effort Fleet cross-sync
       }
     }
   }
 
-  function handleMutationError(err: unknown, fallback: string, reqConnGen: number) {
+  function handleMutationError(
+    err: unknown,
+    fallback: string,
+    reqConnGen: number,
+    loopMachine?: string | null
+  ) {
     if (destroyed || reqConnGen !== app.connectionGeneration) return;
     if (isLoopStateChangedError(err)) {
       app.showToast('Loop changed elsewhere — refreshing latest state', 'alert');
@@ -353,6 +414,7 @@
       return;
     }
     if (isSocketRemoteUnsupportedError(err)) {
+      app.markMachineSocketOnly(loopMachine, reqConnGen);
       app.showToast(
         'Prompt actions are unavailable for linked tasks on socket-only remote machines.',
         'alert'
@@ -570,6 +632,9 @@
   }
 
   async function handleTriggerAction(loop: OpenLoop, action: LoopAction) {
+    // Never replace or prepare another confirmation while an execution is actively submitting (Audit P0.1).
+    if (confirmDraft?.submitting) return;
+
     if (action.type === 'reply') {
       openTarget(loop);
       return;
@@ -591,8 +656,8 @@
     }
 
     // 2-step confirmation flow (OPEN-LOOPS-SPEC v8 §3.5, §4.3, Audit P0.1):
-    // Revoke any currently open draft before replacing it, and serialize via monotonic confirmGen
-    // so late/stale/abandoned /confirm responses ALWAYS revoke their tokens immediately.
+    // Revoke any currently open (non-submitting) draft before replacing it, and serialize via
+    // monotonic confirmGen so late/stale/abandoned /confirm responses ALWAYS revoke immediately.
     if (confirmDraft) {
       const oldDraft = confirmDraft;
       confirmDraft = null;
@@ -618,12 +683,18 @@
         action_id: action.id,
         actor: 'app',
       });
-      if (destroyed || reqGen !== confirmGen || reqConnGen !== app.connectionGeneration) {
-        // Superseded by another request, component unmounted, or hub switched: revoke immediately!
+      if (
+        destroyed ||
+        reqGen !== confirmGen ||
+        reqConnGen !== app.connectionGeneration ||
+        hasSubmittingDraft()
+      ) {
+        // Superseded by another request, submitting execution, unmount, or hub switch: revoke immediately!
         void revokeTokenOnce(reqSettings, reqConnGen, loop.id, confirmation.token, action.id);
         return;
       }
       confirmDraft = {
+        draftId: ++nextDraftId,
         loop,
         action,
         confirmation,
@@ -637,7 +708,7 @@
       };
     } catch (e) {
       if (destroyed || reqGen !== confirmGen || reqConnGen !== app.connectionGeneration) return;
-      handleMutationError(e, 'Could not prepare confirmation', reqConnGen);
+      handleMutationError(e, 'Could not prepare confirmation', reqConnGen, loop.machine);
     } finally {
       if (reqConnGen === app.connectionGeneration) setBusy(loop.id, false);
     }
@@ -666,6 +737,8 @@
   async function executeConfirmedAction() {
     const draft = confirmDraft;
     if (!draft || draft.submitting || draft.submissionAttempted) return;
+    const myDraftId = draft.draftId;
+    const isCurrentDraft = () => confirmDraft?.draftId === myDraftId;
     const reqConnGen = draft.connectionGeneration;
     const reqSettings = draft.settingsSnapshot;
     const prevStateHint = loopEffectiveState(draft.loop);
@@ -709,7 +782,7 @@
         typeof res === 'object' &&
         (res.delivery_uncertain === true || res.run?.status === 'unknown')
       ) {
-        confirmDraft = null;
+        if (isCurrentDraft()) confirmDraft = null;
         app.showToast('Delivery uncertain — inspect pane and reconcile', 'alert');
         await load(true);
         void syncGlobalOpenLoopsAndFleet(reqConnGen);
@@ -724,20 +797,30 @@
             : undefined) ||
           'Execution did not confirm success — refreshing loop state to verify.';
         const consumed = Boolean(res && typeof res === 'object' && res.run);
-        confirmDraft = {
-          ...draft,
-          submitting: false,
-          submissionAttempted: true,
-          tokenConsumed: consumed,
-          error: detail,
-        };
+        if (isCurrentDraft()) {
+          confirmDraft = {
+            ...draft,
+            submitting: false,
+            submissionAttempted: true,
+            tokenConsumed: consumed,
+            error: detail,
+          };
+        } else if (!consumed) {
+          void revokeTokenOnce(
+            reqSettings,
+            reqConnGen,
+            draft.loop.id,
+            draft.confirmation.token,
+            draft.action.id
+          );
+        }
         app.showToast(detail, 'alert');
         await load(true);
         void syncGlobalOpenLoopsAndFleet(reqConnGen);
         return;
       }
 
-      confirmDraft = null;
+      if (isCurrentDraft()) confirmDraft = null;
       const isPane = draft.action.type === 'prompt' || draft.action.type === 'keys';
       app.showToast(isPane ? `Sent "${draft.action.label}"` : `Completed "${draft.action.label}"`);
       await load(true);
@@ -756,14 +839,14 @@
         return;
       }
       if (isDeliveryUncertainError(e)) {
-        confirmDraft = null;
+        if (isCurrentDraft()) confirmDraft = null;
         app.showToast('Delivery uncertain — inspect pane and reconcile', 'alert');
         await load(true);
         void syncGlobalOpenLoopsAndFleet(reqConnGen);
         return;
       }
       if (isLoopStateChangedError(e)) {
-        confirmDraft = null;
+        if (isCurrentDraft()) confirmDraft = null;
         void revokeTokenOnce(
           reqSettings,
           reqConnGen,
@@ -776,6 +859,9 @@
         void syncGlobalOpenLoopsAndFleet(reqConnGen);
         return;
       }
+      if (isSocketRemoteUnsupportedError(e)) {
+        app.markMachineSocketOnly(draft.loop.machine, reqConnGen);
+      }
       const msg = isPaneBlockedDialogError(e)
         ? 'Live pane is currently showing a blocked dialog — nothing was sent. Open the session to inspect.'
         : isSocketRemoteUnsupportedError(e)
@@ -785,13 +871,23 @@
             : 'Action failed';
       // Pre-claim or generic execution failure: token consumption is NOT established, so keep
       // `tokenConsumed: false` so Cancel/dismiss/unmount revokes the token cleanly (Audit P0.1).
-      confirmDraft = {
-        ...draft,
-        submitting: false,
-        submissionAttempted: true,
-        tokenConsumed: false,
-        error: msg,
-      };
+      if (isCurrentDraft()) {
+        confirmDraft = {
+          ...draft,
+          submitting: false,
+          submissionAttempted: true,
+          tokenConsumed: false,
+          error: msg,
+        };
+      } else {
+        void revokeTokenOnce(
+          reqSettings,
+          reqConnGen,
+          draft.loop.id,
+          draft.confirmation.token,
+          draft.action.id
+        );
+      }
       await load(true);
       void syncGlobalOpenLoopsAndFleet(reqConnGen);
     } finally {
@@ -806,9 +902,9 @@
 
   function resetScopeAndLoad() {
     loadSeq += 1;
+    invalidatePagination();
     loops = [];
     nextCursor = null;
-    loadingMore = false;
     error = null;
     loading = true;
     void load();
@@ -980,6 +1076,12 @@
   });
 </script>
 
+<div
+  class="inbox-main"
+  inert={confirmDraft !== null}
+  aria-hidden={confirmDraft !== null ? 'true' : undefined}
+  data-testid="inbox-background"
+>
 <Header title="Next Up" onGear={() => (app.settingsOpen = true)}>
   {#snippet subtitle()}
     <p class="t-meta summary-line" class:refreshing>
@@ -1112,7 +1214,7 @@
         {#each loops as loop (loop.id)}
           <LoopCard
             {loop}
-            busy={!!busyLoopIds[loop.id]}
+            busy={!!busyLoopIds[loop.id] || Boolean(confirmDraft?.submitting)}
             onSnooze={handleSnooze}
             onUnsnooze={handleUnsnooze}
             onResolve={(l) => void handleResolve(l)}
@@ -1141,6 +1243,7 @@
       {/if}
     </div>
   {/if}
+</div>
 </div>
 
 <!-- 2-Step Verbatim Confirmation Modal/Sheet (OPEN-LOOPS-SPEC v8 §1.2, §3.5, §4.3) -->
@@ -1246,6 +1349,12 @@
 </Sheet>
 
 <style>
+  .inbox-main {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
   .scroll {
     flex: 1;
     min-height: 0;

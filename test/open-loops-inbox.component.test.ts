@@ -1437,4 +1437,250 @@ describe('Astra Phase 3 Audit Regression Suite (§7 P0, P1, P2)', () => {
     expect(screen.getByTestId('confirm-error').textContent).toContain('claim_rejected');
     expect(app.toast?.text).not.toMatch(/^Sent /);
   });
+
+  // ---------- Astra Final Re-Audit Regression Probes (4 items) ----------
+
+  it('Re-audit Probe 1 (P0.1): pending execution A locks out confirmation B, makes background inert, and never orphans a token', async () => {
+    const loopA = makeLoop({
+      id: 1001,
+      priority: 0,
+      headline: 'Loop A',
+      suggested_actions: [
+        { id: 'act_a', label: 'Action A', type: 'prompt', payload: { text: 'PROMPT_A' } },
+      ],
+    });
+    const loopB = makeLoop({
+      id: 1002,
+      priority: 1,
+      headline: 'Loop B',
+      suggested_actions: [
+        { id: 'act_b', label: 'Action B', type: 'prompt', payload: { text: 'PROMPT_B' } },
+      ],
+    });
+    listLoopsMock.mockResolvedValue(sampleListResponse([loopA, loopB]));
+    confirmLoopMock.mockResolvedValueOnce({
+      token: 'tok_exec_A',
+      loop_id: 1001,
+      loop_version: 1,
+      action_id: 'act_a',
+      expires_at: '2026-12-30T06:30:00Z',
+    });
+
+    const pendingExecA = deferred<{ ok: boolean; loop: OpenLoop }>();
+    executeLoopMock.mockReturnValueOnce(pendingExecA.promise);
+
+    render(Inbox);
+    await flush();
+
+    const btnA = screen
+      .getAllByTestId('loop-suggested-action')
+      .find((b) => b.getAttribute('data-action-id') === 'act_a')!;
+    const btnB = screen
+      .getAllByTestId('loop-suggested-action')
+      .find((b) => b.getAttribute('data-action-id') === 'act_b') as HTMLButtonElement;
+
+    // 1. Prepare confirmation A
+    await fireEvent.click(btnA);
+    await flush();
+    expect(screen.getByTestId('loop-confirm-sheet')).toBeTruthy();
+    // Background container is marked inert & aria-hidden while confirmation sheet is open
+    const bg = screen.getByTestId('inbox-background') as HTMLElement & { inert?: boolean };
+    expect(bg.inert).toBe(true);
+    expect(bg.getAttribute('aria-hidden')).toBe('true');
+
+    // 2. Submit A (leave /action pending)
+    await fireEvent.click(screen.getByTestId('confirm-execute-btn'));
+    await flush();
+
+    // 3. Background action B is disabled & blocked while A is submitting
+    expect(btnB.disabled).toBe(true);
+    await fireEvent.click(btnB);
+    await flush();
+    expect(confirmLoopMock).toHaveBeenCalledTimes(1);
+
+    // 4. Complete execution A -> sheet closes cleanly, zero orphaned token B!
+    pendingExecA.resolve({
+      ok: true,
+      loop: { ...loopA, state: 'resolved', effective_state: 'resolved', version: 2 },
+    });
+    await flush();
+
+    expect(screen.queryByTestId('loop-confirm-sheet')).toBeNull();
+    expect(confirmLoopMock).toHaveBeenCalledTimes(1);
+    expect(revokeConfirmMock).not.toHaveBeenCalled();
+  });
+
+  it('Re-audit Probe 2 (P1.1): delayed Hub A Fleet response after Hub B loads never overwrites Hub B cache', async () => {
+    app.settings = { ...app.settings, bridgeUrl: 'http://hub-a.local:17988', token: 'tok-a' };
+
+    const deferredHubAFleet = deferred<FleetResponse>();
+    const hubBFleet: FleetResponse = {
+      generated_at: '2026-12-30T06:35:00Z',
+      hub_machine: 'hubB',
+      totals: { working: 0, blocked: 0, queued: 0, open_loops: 0 },
+      machines: [{ machine: 'hubB', is_hub: true, reachable: true }],
+      projects: [],
+      unsorted_workspaces: [],
+    };
+    const hubAFleet: FleetResponse = {
+      generated_at: '2026-12-30T06:34:00Z',
+      hub_machine: 'hubA',
+      totals: { working: 1, blocked: 1, queued: 0, open_loops: 3 },
+      machines: [{ machine: 'hubA', is_hub: true, reachable: true }],
+      projects: [],
+      unsorted_workspaces: [],
+    };
+
+    fleetMock.mockImplementation((s: { bridgeUrl: string }) => {
+      if (s.bridgeUrl === 'http://hub-b.local:17988') return Promise.resolve(hubBFleet);
+      return deferredHubAFleet.promise;
+    });
+
+    render(Fleet, {
+      props: {
+        onOpenProject: vi.fn(),
+        onOpenPane: vi.fn(),
+        onOpenSession: vi.fn(),
+      },
+    });
+    await flush();
+
+    // Switch settings to Hub B while Hub A's Fleet request is still pending
+    await app.updateSettings({ bridgeUrl: 'http://hub-b.local:17988', token: 'tok-b' });
+    await flush();
+    expect(app.fleet?.hub_machine).toBe('hubB');
+
+    // Now resolve the delayed Hub A Fleet response — MUST be discarded!
+    deferredHubAFleet.resolve(hubAFleet);
+    await flush();
+
+    expect(app.fleet?.hub_machine).toBe('hubB');
+    expect(app.fleet?.totals.open_loops).toBe(0);
+    expect(app.fleetLegacyFallback).toBe(false);
+  });
+
+  it('Re-audit Probe 3 (P1.3): refreshing Inbox during same-scope Load More never permanently disables Load More', async () => {
+    const item1 = makeLoop({ id: 1101, headline: 'Item 1' });
+    const item2 = makeLoop({ id: 1102, headline: 'Item 2 (stale page 2)' });
+    const pendingPage2 = deferred<LoopListResponse>();
+
+    let listCalls = 0;
+    listLoopsMock.mockImplementation((_s: unknown, opts: Record<string, unknown> = {}) => {
+      if (opts.cursor === 'cursor_page_2') return pendingPage2.promise;
+      listCalls += 1;
+      return Promise.resolve(
+        sampleListResponse([item1], {
+          total_open: 2,
+          next_cursor: 'cursor_page_2',
+        })
+      );
+    });
+
+    render(Inbox);
+    await flush();
+
+    // 1. Start Load More (pending)
+    const loadMoreBtn = screen.getByTestId('inbox-load-more') as HTMLButtonElement;
+    await fireEvent.click(loadMoreBtn);
+    expect(loadMoreBtn.disabled).toBe(true);
+
+    // 2. Refresh Inbox before pagination finishes
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh inbox' }));
+    await flush();
+    expect(listCalls).toBe(2);
+
+    // 3. Resolve delayed pagination request
+    pendingPage2.resolve(sampleListResponse([item2], { total_open: 2, next_cursor: null }));
+    await flush();
+
+    // Load More MUST be re-enabled (NOT permanently stuck disabled!) and stale page 2 ignored
+    const refreshedBtn = screen.getByTestId('inbox-load-more') as HTMLButtonElement;
+    expect(refreshedBtn.disabled).toBe(false);
+    expect(screen.queryByText('Item 2 (stale page 2)')).toBeNull();
+  });
+
+  it('Re-audit Probe 4 (P1.5): suppresses socket-only linked-task prompts using real backend wire shape and learns on 501 fallback', async () => {
+    // Exact current backend wire shape: NO synthetic capabilities/machine_transport on LoopObject!
+    const socketWorkerLoop = makeLoop({
+      id: 1201,
+      task_id: 390,
+      machine: 'mini',
+      bridge_pane_id: 'mini/w3:p1',
+      guard_complete: true,
+      suggested_actions: [
+        { id: 'ship', label: 'Ship It', type: 'prompt', payload: { text: 'Merge now' } },
+        { id: 'abort', label: 'Interrupt', type: 'keys', payload: { keys: ['Escape'] } },
+      ],
+    });
+
+    // Real fleet.py:179-194 + sync.py:453-459 + app-api.mjs:425-436 wire shape for live socket worker
+    app.setFleet({
+      generated_at: '2026-12-30T06:40:00Z',
+      hub_machine: 'macbook',
+      totals: { working: 0, blocked: 0, queued: 0, open_loops: 1 },
+      machines: [
+        {
+          machine: 'macbook',
+          config_name: 'local',
+          is_hub: true,
+          reachable: true,
+          last_snapshot_status: 'complete',
+          last_complete_snapshot_at: '2026-12-30T06:39:00Z',
+          last_transport_ok_at: '2026-12-30T06:39:00Z',
+        },
+        {
+          machine: 'mini',
+          config_name: 'mini',
+          is_hub: false,
+          reachable: false,
+          last_snapshot_status: 'unreachable',
+          last_complete_snapshot_at: null,
+          last_transport_ok_at: null,
+        },
+      ],
+      projects: [],
+      unsorted_workspaces: [],
+    });
+    app.setMachines([
+      { name: 'local', reachable: true, label: 'macbook' },
+      { name: 'mini', reachable: true, label: 'mini' },
+    ]);
+    listLoopsMock.mockResolvedValue(sampleListResponse([socketWorkerLoop]));
+
+    render(Inbox);
+    await flush();
+
+    // Prompt 'ship' is suppressed purely from the real backend wire shape; 'abort' stays visible
+    expect(
+      screen.getAllByTestId('loop-suggested-action').map((a) => a.getAttribute('data-action-id'))
+    ).toEqual(['abort']);
+    expect(screen.getByTestId('socket-remote-prompt-note')).toBeTruthy();
+
+    // Also verify runtime 501 socket_remote_followup_unsupported learns the machine without disabling Inbox
+    cleanup();
+    app.resetLoopsState();
+    app.fleet = null;
+    app.setMachines([]);
+    listLoopsMock.mockResolvedValue(sampleListResponse([socketWorkerLoop]));
+    confirmLoopMock.mockRejectedValueOnce(
+      new ApiError('HTTP 501: socket_remote_followup_unsupported', 501, undefined, {
+        error: 'socket_remote_followup_unsupported',
+      })
+    );
+
+    render(Inbox);
+    await flush();
+
+    const shipBtn = screen
+      .getAllByTestId('loop-suggested-action')
+      .find((a) => a.getAttribute('data-action-id') === 'ship')!;
+    await fireEvent.click(shipBtn);
+    await flush();
+
+    expect(app.loopsUnsupported).toBe(false);
+    expect(app.socketOnlyMachines['mini']).toBe(true);
+    expect(
+      screen.getAllByTestId('loop-suggested-action').map((a) => a.getAttribute('data-action-id'))
+    ).toEqual(['abort']);
+  });
 });

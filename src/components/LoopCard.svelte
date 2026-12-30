@@ -101,7 +101,11 @@
   });
 
   const promptSupport = $derived(
-    isLoopPromptSupported(loop, { fleet: app.fleet, machines: app.machines })
+    isLoopPromptSupported(loop, {
+      fleet: app.fleet,
+      machines: app.machines,
+      socketOnlyMachines: app.socketOnlyMachines,
+    })
   );
   const visibleSuggestedActions = $derived(
     loop.suggested_actions.filter((a) => !(a.type === 'prompt' && !promptSupport.supported))

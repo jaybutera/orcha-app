@@ -221,24 +221,38 @@
     return bits.join(' · ');
   }
 
+  let fleetLoadSeq = 0;
+  let fleetDestroyed = false;
+
   async function load(quiet = false) {
+    const reqSeq = ++fleetLoadSeq;
+    const reqConnGen = app.connectionGeneration;
+    const reqSettings = { ...app.settings };
     if (quiet) refreshing = true;
     try {
-      const next = await projtrack.fleet(app.settings, { includeIgnored: showIgnored });
-      app.setFleet(next);
+      const next = await projtrack.fleet(reqSettings, { includeIgnored: showIgnored });
+      if (fleetDestroyed || reqConnGen !== app.connectionGeneration || reqSeq !== fleetLoadSeq) {
+        return;
+      }
+      if (!app.setFleet(next, reqConnGen)) return;
       error = null;
       app.noteSuccess();
     } catch (e) {
-      if (isFleetUnsupportedError(e)) {
-        // Older hub without Phase 2A GET /projtrack/fleet -> graceful fallback to Phase 0.
-        app.enableLegacyFleetFallback();
+      if (fleetDestroyed || reqConnGen !== app.connectionGeneration || reqSeq !== fleetLoadSeq) {
         return;
       }
-      error = apiFailureText(`projtrack at ${app.settings.bridgeUrl}`, e, !!app.settings.token);
+      if (isFleetUnsupportedError(e)) {
+        // Older hub without Phase 2A GET /projtrack/fleet -> graceful fallback to Phase 0.
+        app.enableLegacyFleetFallback(reqConnGen);
+        return;
+      }
+      error = apiFailureText(`projtrack at ${reqSettings.bridgeUrl}`, e, !!reqSettings.token);
       app.noteFailure();
     } finally {
-      loading = false;
-      refreshing = false;
+      if (!fleetDestroyed && reqConnGen === app.connectionGeneration && reqSeq === fleetLoadSeq) {
+        loading = false;
+        refreshing = false;
+      }
     }
   }
 
@@ -334,7 +348,10 @@
     const timer = setInterval(() => {
       if (app.visible) void load(true);
     }, app.intervals.projects);
-    return () => clearInterval(timer);
+    return () => {
+      fleetDestroyed = true;
+      clearInterval(timer);
+    };
   });
 
   let wasVisible = true;
@@ -350,6 +367,19 @@
     if (rev !== lastLoopSyncRev) {
       lastLoopSyncRev = rev;
       if (app.visible && !app.fleetLegacyFallback) void load(true);
+    }
+  });
+
+  // Reload cleanly when hub URL/token switches on standalone Fleet mounts (Audit P1.1).
+  let mountedConnGen = app.connectionGeneration;
+  $effect(() => {
+    const nextGen = app.connectionGeneration;
+    if (nextGen !== mountedConnGen) {
+      mountedConnGen = nextGen;
+      fleetLoadSeq += 1;
+      error = null;
+      loading = true;
+      void load();
     }
   });
 </script>

@@ -193,11 +193,13 @@
 
     // Refresh unified fleet slice quietly when not in legacy fallback mode.
     if (!app.fleetLegacyFallback && typeof projtrack.fleet === 'function') {
+      const reqConnGen = app.connectionGeneration;
+      const reqSettings = { ...app.settings };
       try {
-        const f = await projtrack.fleet(app.settings);
-        app.setFleet(f);
+        const f = await projtrack.fleet(reqSettings);
+        app.setFleet(f, reqConnGen);
       } catch (e) {
-        if (isFleetUnsupportedError(e)) {
+        if (isFleetUnsupportedError(e) && reqConnGen === app.connectionGeneration) {
           app.fleetLegacyFallback = true;
         }
       }
